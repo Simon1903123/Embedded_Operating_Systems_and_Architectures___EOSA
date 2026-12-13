@@ -2373,3 +2373,618 @@ Answer keys: \texttt{schedule}, \texttt{U}, \texttt{bound}, \texttt{R\_a}, \text
 \end{itemize}
 
 \paragraph{Next week.} Scheduling is complete. One last week on the scratch-OS adds a single, very simple mechanism to \textbf{synchronise} tasks (semaphores and mutexes are very hard to implement). Then the course moves to \textbf{FreeRTOS}, where everything is already there: the second part studies OS concepts by using a full operating system and understanding its behaviour. FreeRTOS is an order of magnitude bigger than the scratch-OS, and Linux far bigger still.
+
+
+
+\section{A prova di coglione}
+La settimana scorsa il real-time si è fermato al \emph{timeline scheduling}: l'ordine dei job si decide una volta sola, offline, e per sapere se funziona bisogna disegnare tutto l'iperperiodo. Questo capitolo fa il passo successivo e risponde a tre domande:
+\begin{enumerate}
+    \item se lo scheduler sceglie \emph{a run time} in base alle priorità, \textbf{chi deve avere la priorità più alta}?
+    \item come si \textbf{dimostra in anticipo}, con un conto e senza disegnare niente, che ogni deadline sarà rispettata?
+    \item che cosa si fa con il lavoro \textbf{non periodico} (un pulsante, un messaggio dalla rete, un allarme)?
+\end{enumerate}
+È \textbf{solo teoria}: lo scratch-OS non cambia, ma all'esame c'è sempre un esercizio su questi algoritmi. Il percorso è diviso in tre unità.
+
+\begin{itemize}
+    \item \textbf{Unità 1: priorità fisse.} Ogni task periodico riceve una priorità una volta per tutte. La regola giusta è \emph{rate monotonic} (RM): periodo più corto, priorità più alta. Per sapere se un insieme di task funziona con RM ci sono due test: il \emph{bound di Liu--Layland}, una formula da dieci secondi che però a volte risponde ``non so'', e la \emph{response-time analysis} (RTA), un piccolo algoritmo iterativo che risponde sempre.
+    \item \textbf{Unità 2: priorità dinamiche e job singoli.} Con \emph{EDF} la priorità si ricalcola di continuo: gira il job con la deadline più vicina. Il test diventa banale ($U \le 1$) e la CPU si può usare al 100\%, ma in sovraccarico il sistema diventa imprevedibile. Poi si passa ai job \emph{one-shot}, che arrivano una volta sola: senza periodo non si può garantire niente, si può solo essere il meno possibile in ritardo (\emph{lateness}). Due algoritmi ottimi: \emph{Jackson} (tutti i job arrivano insieme) e \emph{Horn} (arrivano quando vogliono).
+    \item \textbf{Unità 3: insiemi misti.} Task periodici critici e job aperiodici nello stesso sistema. Tre modi di servire gli aperiodici senza rovinare le garanzie dei periodici: in \emph{background} (solo quando la CPU è libera), con un \emph{polling server} o con un \emph{deferrable server} (un finto task periodico che presta il suo tempo agli aperiodici). Chiudono il capitolo le cause che rendono un sistema reale meno prevedibile della teoria e il metodo per risolvere l'esercizio di scheduling dell'esame.
+\end{itemize}
+
+In breve: prima \emph{chi} va per primo e \emph{come si dimostra} che funziona; poi che cosa cambia se le priorità si muovono o se il lavoro arriva una volta sola; infine come si mettono insieme le due cose in un sistema vero, e come si porta a casa l'esercizio d'esame.
+
+\paragraph*{La mappa del capitolo.} Tutti gli algoritmi del capitolo in una tabella. Tienila come riferimento: ogni riga è spiegata nelle unità qui sotto.
+\begin{center}
+    \small
+    \begin{tabular}{p{3.3cm} p{6.0cm} p{3.9cm}}
+        \hline
+        \textbf{che cosa schedulo} & \textbf{algoritmo: chi gira} & \textbf{come so se funziona} \\
+        \hline
+        task periodici & \textbf{RM}: periodo più corto (priorità fissa) & $U \le U_{lub}(n)$ basta; se no, RTA (esatto) \\
+        task periodici & \textbf{EDF}: deadline assoluta più vicina (priorità dinamica) & $U \le 1$ (esatto) \\
+        job one-shot, tutti a 0 & \textbf{Jackson} (EDD): deadline più vicina, senza preemption & $L_{max} \le 0$; EDD è ottimo \\
+        job one-shot, arrivi qualsiasi & \textbf{Horn}: deadline assoluta più vicina, con preemption & $L_{max} \le 0$; Horn è ottimo \\
+        periodici + aperiodici & \textbf{background}: aperiodici solo a CPU libera & test di RM sui soli periodici \\
+        periodici + aperiodici & \textbf{polling server}: un task ($C_s$, $T_s$) che perde il budget & $\prod (U_i + 1) \le \frac{2}{U_s + 1}$ \\
+        periodici + aperiodici & \textbf{deferrable server}: come il polling, ma tiene il budget & $\prod (U_i + 1) \le \frac{U_s + 2}{2U_s + 1}$ \\
+        \hline
+    \end{tabular}
+\end{center}
+
+\paragraph*{Ripasso lampo (settimana 5).} Tutto il capitolo usa lo stesso modello e la stessa notazione:
+\begin{itemize}
+    \item un insieme \textbf{fisso} di task \textbf{periodici} e \textbf{indipendenti}, \textbf{una} CPU, preemption ammessa, overhead del kernel trascurabile, tempo in unità intere;
+    \item ogni task ha WCET $C$, periodo $T$ e deadline relativa $D = T$ (\emph{sempre}, nel corso); il job $k$ è rilasciato in $a = \Phi + (k-1)\,T$ (fase $\Phi$, di solito 0) e deve finire entro $d = a + D$, cioè entro il rilascio successivo;
+    \item tempo di risposta $R = f - a$ (deadline rispettata se $R \le D$) e lateness $L = f - d$ (negativa: in anticipo; positiva: in ritardo);
+    \item utilizzo $U = \sum C_i / T_i$: con $U > 1$ la CPU non basta e \textbf{nessun} algoritmo rispetta tutte le deadline; iperperiodo $H = \mathrm{LCM}(T_1, \dots, T_n)$, dopo il quale lo schedule si ripete;
+    \item lo slot $t$ va da $t$ a $t+1$: chi gira negli slot 3, 4 e 5 finisce a \textbf{6};
+    \item parità: chi sta girando tiene la CPU; se nessuno dei pari sta girando, vince la lettera più bassa.
+\end{itemize}
+
+
+\subsection{Unità 1}
+
+\paragraph*{L'idea.} D'ora in poi lo scheduler decide \emph{mentre il sistema gira}: esegue sempre il task pronto con la priorità più alta, e un task più importante che diventa pronto toglie subito la CPU a chi sta girando (preemption). Restano due problemi: \textbf{quale} priorità dare a ogni task, e come \textbf{dimostrare}, prima di accendere il sistema, che con quella scelta nessuno mancherà mai una deadline.
+
+\subsubsection*{1. La scelta delle priorità conta}
+Due task: A ($C = 2$, $T = 5$) e B ($C = 4$, $T = 10$), quindi $U = 0.4 + 0.4 = 0.800$: la CPU basta e avanza. Proviamo le due scelte possibili.
+\begin{verbatim}
+    B > A (prima il task piu' lungo)
+    time  0         10
+        |.........|
+    A     ....####..   <- A1 manca la deadline a 5
+    B     ####......
+    CPU   BBBBAAAA..
+
+    A > B (rate monotonic)
+    time  0         10
+        |.........|
+    A     ##...##...
+    B     ..###..#..
+    CPU   AABBBAAB..
+\end{verbatim}
+\begin{itemize}
+    \item \textbf{Prima il task più lungo} (B $>$ A): B occupa la CPU da 0 a 4, $A_1$ parte a 4 e finisce a 6, dopo la sua deadline 5. Deadline mancata, con la CPU libera il 20\% del tempo.
+    \item \textbf{Prima il periodo più corto} (A $>$ B): A gira 0--2, poi B; a 5 arriva $A_2$ e interrompe B; B riprende a 7 e finisce a 8, ben prima di 10. Tutto rispettato.
+\end{itemize}
+\textbf{Morale}: $U \le 1$ non basta, conta \emph{chi} aspetta. B aveva tempo fino a 10 e poteva permettersi di aspettare; A no. Con $D = T$, il task con il periodo più corto ha sempre la deadline più vicina, quindi deve passare per primo.
+
+\subsubsection*{2. Rate monotonic (RM)}
+RM, usato praticamente in tutti i sistemi embedded, ricava una priorità fissa dal periodo:
+\[
+\text{priorità} = \frac{1}{T} \qquad \text{(periodo più corto} = \text{priorità più alta)}
+\]
+\begin{itemize}
+    \item \textbf{Fissa}: si calcola una volta, prima di partire, e non cambia mai. Conta solo l'\textbf{ordine}, non il valore di $1/T$.
+    \item \textbf{Preemptive}: il rilascio di un task con periodo più corto interrompe quello che sta girando.
+    \item \textbf{Stesso periodo}: vince la lettera più bassa (regola del corso).
+    \item \textbf{Implementazione}: una coda di pronti per ogni livello di priorità; gira la testa della coda più alta non vuota. Lo sa fare qualsiasi RTOS.
+    \item \textbf{Da dove vengono i numeri}: il periodo è una \emph{scelta di progetto}, dettata dalla sicurezza (un video a 60 fps ha $T = 1/60$\,s; un freno che deve reagire entro 1\,ms ha $T = 1$\,ms); il WCET invece va \emph{misurato}, ed è la parte difficile.
+\end{itemize}
+Un risultato classico di Liu e Layland, che non è nelle slide ma spiega perché si usa proprio RM: con $D = T$, RM è la \textbf{migliore} assegnazione a priorità fisse. Se un insieme è fattibile con qualche scelta di priorità fisse, lo è anche con RM.
+
+\subsubsection*{3. Disegnare a mano: il metodo degli eventi}
+Lo scheduler lavora solo in due momenti, gli \textbf{eventi}: un \textbf{rilascio} (inizia un periodo e il task torna pronto) e la \textbf{fine di un job} (bisogna scegliere qualcun altro). Tra due eventi non cambia niente. Quindi:
+\begin{enumerate}
+    \item segna sul foglio, riga per riga, una freccia a ogni rilascio ($0, T, 2T, \dots$): con $D = T$ ogni freccia è anche la deadline del job precedente;
+    \item vai da un evento al successivo e, a ogni evento, fai girare il task pronto con la priorità più alta;
+    \item un task che ha finito il suo job torna pronto solo alla freccia successiva; se nessuno è pronto, la CPU è idle (\texttt{.}).
+\end{enumerate}
+Esempio: A ($C = 1, T = 4$), B ($C = 1, T = 5$), C ($C = 2, T = 10$), quindi A $>$ B $>$ C e $H = \mathrm{LCM}(4, 5, 10) = 20$.
+\begin{verbatim}
+    time  0         10        20
+        |.........|.........|
+    A     #...#...#...#...#...
+    B     .#...#....#....#....
+    C     ..##.......#.#......
+    CPU   ABCCAB..A.BCAC.BA...
+\end{verbatim}
+A 12 arriva $A_4$ mentre gira $C_2$: A è più importante e C viene interrotto (preemption); C riprende a 13 e finisce a 14, entro la sua deadline 20. Nessuna deadline mancata: l'insieme è fattibile.
+
+\paragraph*{Se una deadline salta.} Un job in ritardo \textbf{non si butta}: continua a girare finché non finisce, e ritarda chi viene dopo. All'esame si riporta solo la \textbf{prima} deadline mancata, nel formato \texttt{first\_miss=A@5}: il task e l'istante della deadline che ha mancato.
+
+\subsubsection*{4. Che cos'è un test: sufficiente, necessario, esatto}
+Disegnare l'iperperiodo funziona sempre, ma $H$ può esplodere (periodi 7, 11 e 13 danno $H = 1001$), i periodi veri sono in millisecondi o microsecondi, e un progettista vuole sapere subito se aggiungere un task o allungare un WCET rompe tutto. Serve un \textbf{test}: un conto su $C$ e $T$ che decide senza disegnare. Ce ne sono di tre tipi, ed è fondamentale non confonderli:
+\begin{itemize}
+    \item \textbf{sufficiente}: se il test \emph{passa}, l'insieme è sicuramente fattibile; se \emph{fallisce}, \textbf{non si sa niente};
+    \item \textbf{necessario}: se il test \emph{fallisce}, l'insieme è sicuramente non fattibile; se passa, non si sa niente. $U \le 1$ è necessario, e vale per \emph{qualsiasi} algoritmo;
+    \item \textbf{esatto} (necessario e sufficiente): risponde sempre, sì o no.
+\end{itemize}
+Un'analogia: ``se piove, la strada è bagnata''. La pioggia è una condizione \emph{sufficiente}: se piove la strada è di sicuro bagnata, ma una strada bagnata non prova che piova (qualcuno potrebbe averla lavata). La strada bagnata è una condizione \emph{necessaria}: se la strada è asciutta, di sicuro non piove.
+
+Per RM l'asse di $U$ si divide così in tre zone:
+\begin{center}
+    \small
+    \begin{tabular}{l l}
+        \hline
+        \textbf{zona} & \textbf{verdetto} \\
+        \hline
+        $U \le U_{lub}(n)$ & fattibile con RM, fine (Liu--Layland passa) \\
+        $U_{lub}(n) < U \le 1$ & \textbf{non si sa}: decide RTA \\
+        $U > 1$ & non fattibile con nessun algoritmo \\
+        \hline
+    \end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u1-tests.png}
+    \caption{I tre tipi di test sull'asse dell'utilizzo, con $n = 3$ task. Sotto 0.780 Liu--Layland dimostra la fattibilità; sopra 1 nessun algoritmo funziona; in mezzo decide solo un test esatto, RTA. SA2 e SA19 hanno entrambi $U = 1$, ma solo SA2 è fattibile con RM.}
+\end{figure}
+
+\subsubsection*{5. Il bound di Liu--Layland (test sufficiente)}
+Liu e Layland (1973) hanno dimostrato che $n$ task periodici del nostro modello sono fattibili con RM se
+\[
+U = \sum_{i=1}^{n} \frac{C_i}{T_i} \le U_{lub}(n) = n \left( 2^{1/n} - 1 \right)
+\]
+\begin{center}
+    \small
+    \begin{tabular}{c | c c c c c c c}
+        \hline
+        $n$ & 1 & 2 & 3 & 4 & 5 & 10 & $n \to \infty$ \\
+        \hline
+        $U_{lub}(n)$ & 1.000 & 0.828 & 0.780 & 0.757 & 0.743 & 0.718 & $\ln 2 \approx 0.693$ \\
+        \hline
+    \end{tabular}
+\end{center}
+\begin{itemize}
+    \item \textbf{Come si usa}: calcola $U$ con tre decimali e confrontalo con $U_{lub}(n)$ invece che con 1, dove $n$ è il numero di task. Ricorda la formula, non la tabella: con tre task $2^{1/3} = 1.260$, quindi $3 \times 0.260 = 0.780$.
+    \item Il bound \textbf{scende} con $n$: un task in più abbassa la soglia (da 0.780 con 3 task a 0.757 con 4). Non va però mai sotto $\ln 2 \approx 0.693$: un insieme con $U \le 0.693$ è fattibile con RM qualunque sia $n$.
+    \item \textbf{Perché è minore di 1?} Il bound vale per \emph{qualsiasi} combinazione di periodi, quindi è tarato sul caso peggiore. Con priorità rigide e periodi ``storti'', il tempo libero può capitare spezzettato nei momenti sbagliati, e il task meno importante manca la deadline anche se in totale la CPU basterebbe. Con periodi \textbf{armonici} (ognuno divide il successivo, per esempio 2, 4, 8) questo non succede e RM arriva fino a $U = 1$ (Self-assessment 2).
+\end{itemize}
+Sopra il bound può succedere di tutto. Due insiemi, scritti come ($C$, $T$):
+\begin{itemize}
+    \item A (1, 4), B (2, 6), C (3, 12): $U = 0.833 > 0.780$, eppure il Gantt mostra che ogni deadline è rispettata;
+    \item A (2, 5), B (4, 7): $U = 0.971 > 0.828$, e $B_1$ finisce a 8, dopo la deadline 7.
+\end{itemize}
+Stesso verdetto del test (``non so''), risposte opposte: serve un test \textbf{esatto}.
+
+\subsubsection*{6. Response-time analysis (RTA): il test esatto}
+\paragraph*{L'idea in parole.} Un task può essere ritardato solo dai task con priorità più alta, che gli rubano la CPU: è l'\textbf{interferenza}. Il tempo di risposta è quindi
+\[
+R_i = \underbrace{C_i}_{\text{il mio lavoro}} + \underbrace{\text{lavoro dei task più importanti arrivato mentre aspetto}}_{\text{interferenza}}
+\]
+
+\paragraph*{Quale job guardare: l'istante critico.} RTA cerca il tempo di risposta \emph{peggiore} di ogni task. Un job trova più lavoro davanti a sé quando tutti i task più importanti vengono rilasciati \textbf{nello stesso istante} (l'\textbf{istante critico}). Con tutte le fasi a 0 succede proprio a $t = 0$: il \textbf{primo job} di ogni task è il caso peggiore, e $R_i$ è il suo istante di fine.
+
+\paragraph*{Contare l'interferenza.} In una finestra $[0, R)$ il task $j$ viene rilasciato a $0, T_j, 2T_j, \dots$, cioè $\lceil R / T_j \rceil$ volte (arrotondamento per \textbf{eccesso}: $\lceil 7/4 \rceil = 2$), e ogni suo job costa $C_j$:
+\[
+R_i = C_i + \sum_{j \in hp(i)} \left\lceil \frac{R_i}{T_j} \right\rceil C_j
+\]
+dove $hp(i)$ è l'insieme dei task con priorità più alta di $i$. $R_i$ compare da tutte e due le parti, quindi l'equazione si risolve \textbf{per iterazione}:
+\begin{itemize}
+    \item \textbf{partenza}: $R_i^{(0)} = C_i$ (ancora nessuna interferenza);
+    \item \textbf{passo}: $R_i^{(k+1)} = C_i + \sum_{j \in hp(i)} \lceil R_i^{(k)} / T_j \rceil \, C_j$;
+    \item \textbf{stop 1, punto fisso}: $R_i^{(k+1)} = R_i^{(k)}$. Quello è $R_i$; se $R_i \le D_i$, la deadline è rispettata;
+    \item \textbf{stop 2}: $R_i^{(k+1)} > D_i$. Deadline mancata, inutile continuare; per convenzione $R_i$ è quel primo valore sopra $D_i$.
+\end{itemize}
+Il task con la priorità più alta non subisce interferenza: $R = C$ subito. L'insieme è fattibile con RM \textbf{se e solo se} $R_i \le D_i$ per ogni task.
+
+\paragraph*{Perché l'iterazione ha senso.} Chiediti: ``se finissi all'istante $R$, quanti job più importanti sarebbero arrivati nel frattempo?''. Aggiungi il loro lavoro: ora finisci più tardi, la finestra si allunga e magari ci entra un altro job. Ripeti. $R$ può solo crescere; quando nella finestra non entra più niente di nuovo il conto si ferma, ed è proprio l'istante in cui il job finisce.
+
+\paragraph*{Esempio.} A (1, 4), B (2, 6), C (3, 12), priorità A $>$ B $>$ C, $U = 0.833 > 0.780$: il bound non decide.
+\begin{itemize}
+    \item A: nessuno sopra, $R_A = C_A = 1 \le 4$.
+    \item B: interferisce solo A. $R_B$: $2 \to 2 + \lceil 2/4 \rceil \cdot 1 = 3 \to 2 + \lceil 3/4 \rceil \cdot 1 = 3$, punto fisso, $R_B = 3 \le 6$.
+    \item C: interferiscono A e B. Conviene una tabellina, una riga per passo:
+\end{itemize}
+\begin{center}
+    \small
+    \begin{tabular}{c c c c c}
+        \hline
+        $k$ & $R_C^{(k)}$ & job di A: $\lceil R/4 \rceil \cdot 1$ & job di B: $\lceil R/6 \rceil \cdot 2$ & $R_C^{(k+1)} = 3 + \dots$ \\
+        \hline
+        0 & 3 & 1 & 2 & 6 \\
+        1 & 6 & 2 & 2 & 7 \\
+        2 & 7 & 2 & 4 & 9 \\
+        3 & 9 & 3 & 4 & 10 \\
+        4 & 10 & 3 & 4 & \textbf{10} \\
+        \hline
+    \end{tabular}
+\end{center}
+Al passo 4 il valore non cambia più: punto fisso, $R_C = 10 \le 12$. Fattibile con RM, anche se sopra il bound. Ogni passo aggiunge i job rilasciati dentro la finestra precedente: $A_2$ (rilasciato a 4) entra quando la finestra arriva a 6, $B_2$ (a 6) quando arriva a 7, $A_3$ (a 8) quando arriva a 9; a 10 non entra niente di nuovo, perché $A_4$ e $B_3$ arrivano solo a 12. Il Gantt conferma: $C_1$ finisce proprio a 10.
+
+\paragraph*{Quando la deadline salta.} A (2, 5), B (4, 7). $R_B$: $4 \to 4 + \lceil 4/5 \rceil \cdot 2 = 6 \to 4 + \lceil 6/5 \rceil \cdot 2 = 8 > 7$: stop, $R_B = 8$, non fattibile con RM, \texttt{first\_miss=B@7}. Nella finestra $[0, 6)$ è entrato $A_2$, rilasciato a 5: due unità di interferenza in più, ed è quella che fa saltare B.
+
+\paragraph*{Le trappole di RTA.}
+\begin{itemize}
+    \item Prima l'arrotondamento, poi la moltiplicazione: $\lceil R/T_j \rceil \cdot C_j$.
+    \item Un job rilasciato \emph{esattamente} in $R$ non entra nella finestra $[0, R)$: $\lceil 10/5 \rceil = 2$, non 3.
+    \item Nella somma vanno \emph{solo} i task con priorità più alta (periodo più corto; a parità di periodo, lettera più bassa).
+    \item Se la deadline salta, $R$ è il primo valore sopra $D$, \emph{non} l'istante di fine vero (nel Self-assessment 19 RTA dà $R_C = 11$, ma $C_1$ finisce a 12).
+    \item Quando la deadline è rispettata, $R_i$ coincide con la fine del primo job nel Gantt: è un ottimo controllo incrociato.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u1-rta-iteration.png}
+    \caption{RTA come iterazione verso un punto fisso. La funzione a gradini è il lavoro rilasciato in una finestra lunga $R$; ogni passo legge il valore sulla curva e lo riporta sulla diagonale. A sinistra il task C dell'esempio si ferma a $R_C = 10 \le 12$; a destra il task B di A (2, 5), B (4, 7) salta a 8, sopra $D = 7$, e l'iterazione si ferma.}
+\end{figure}
+
+\paragraph*{Riassunto dei test a priorità fisse.} $U \le 1$: necessario, per ogni algoritmo. $U \le U_{lub}(n)$: sufficiente, solo per RM, si fa in dieci secondi. RTA: esatto per RM, qualche conto in più. All'esame: prima $U$, poi il bound, e RTA quando il bound non decide. Attenzione però: se le chiavi chiedono \texttt{R\_<task>}, quei valori vanno dati comunque, anche quando il bound passa (sono i tempi di risposta del primo job, gli stessi che darebbe RTA). \texttt{schedsim explain} stampa il bound e ogni iterazione di RTA: è il modo più rapido per trovare un errore nei conti.
+
+
+\subsection{Unità 2}
+
+\paragraph*{L'idea.} RM non è \textbf{ottimo}: esistono insiemi con $U \le 1$ che RM non riesce a schedulare, come A (2, 5), B (4, 7) appena visto. Il colpevole è la rigidità: la priorità è attaccata al \emph{task} e non guarda quanto è urgente il singolo \emph{job} in quel momento. EDF toglie questo vincolo e arriva al 100\% della CPU. Nella seconda metà dell'unità si esce dal mondo periodico: job che arrivano una volta sola, per i quali non si può garantire niente, ma si può essere il meno possibile in ritardo.
+
+\subsubsection*{1. Earliest Deadline First (EDF)}
+\textbf{Regola}: a ogni istante gira il job pronto con la \textbf{deadline assoluta più vicina}, $d = a + D$.
+\begin{itemize}
+    \item La priorità appartiene al \textbf{job}, non al task: due job dello stesso task hanno deadline diverse, quindi l'ordine fra A e B cambia nel tempo (priorità \textbf{dinamica}).
+    \item \textbf{Preemptive}, ma solo se il nuovo job ha una deadline \textbf{strettamente} più vicina.
+    \item \textbf{Parità} di deadline: chi gira tiene la CPU; se nessuno dei pari sta girando, vince la lettera più bassa.
+    \item \textbf{Costo}: a ogni rilascio il kernel calcola $d$ e tiene i job pronti ordinati per deadline. È più lavoro dello scheduler a priorità fisse, e molti RTOS offrono solo quelle.
+\end{itemize}
+
+\subsubsection*{2. Il test di EDF: $U \le 1$, ed è esatto}
+Nel nostro modello (task indipendenti, preemptive, $D = T$, una CPU) un insieme è fattibile con EDF \textbf{se e solo se}
+\[
+U = \sum_{i=1}^{n} \frac{C_i}{T_i} \le 1
+\]
+Niente bound, niente iterazioni: la condizione necessaria della settimana 5 diventa anche sufficiente. EDF è \textbf{ottimo} su una CPU (se un algoritmo qualsiasi rispetta tutte le deadline, ci riesce anche EDF) e può usare il \textbf{100\%} della CPU, mentre RM è garantito solo fino a $U_{lub}(n)$. Se l'esercizio chiede il Gantt, si disegna comunque su un iperperiodo.
+
+\paragraph*{Esempio.} A (1, 4), B (2, 6), C (3, 8): $U = 23/24 = 0.958$, molto sopra il bound di RM (0.780) ma $\le 1$, quindi fattibile con EDF. $H = 24$:
+\begin{verbatim}
+    time  0         10        20
+        |.........|.........|...
+    A     #.....#..#...#..#...#...
+    B     .##....##.....##.....##.
+    C     ...###....###....###....
+    CPU   ABBCCCABBACCCABBACCCABB.
+\end{verbatim}
+
+\subsubsection*{3. La trappola di EDF: le parità}
+Con $D = T$ le deadline sono multipli dei periodi, quindi coincidono spesso. Nell'esempio:
+\begin{itemize}
+    \item a 4 viene rilasciato $A_2$ con $d = 8$, la \textbf{stessa} deadline di $C_1$ che sta girando: parità, C continua (con RM, A avrebbe interrotto C);
+    \item a 8 arriva $A_3$ ($d = 12$) mentre gira $B_2$ ($d = 12$): parità, B continua;
+    \item a 20 $A_6$ e $B_4$ hanno entrambi $d = 24$ e nessuno dei due sta girando ($C_3$ ha appena finito): vince la lettera più bassa, A.
+\end{itemize}
+\textbf{Metodo}: a ogni evento scrivi accanto a ogni job pronto la sua deadline assoluta (per un task periodico è semplicemente il suo prossimo rilascio); gira quello con il valore più piccolo; se è uguale a quello di chi sta girando, non cambia niente. Con RM il metodo è lo stesso, ma senza ricalcolare nulla.
+
+\subsubsection*{4. RM contro EDF sullo stesso insieme}
+A (2, 5), B (4, 7), $U = 34/35 = 0.971$.
+\begin{itemize}
+    \item \textbf{RM}: A è sempre più importante. A 5 arriva $A_2$ e interrompe $B_1$, che finisce a 8: deadline 7 mancata (RTA dà $R_B = 8$).
+    \item \textbf{EDF}: a 5, $A_2$ ha $d = 10$ e $B_1$ ha $d = 7$. B è più urgente, tiene la CPU e finisce a 6. Con $U \le 1$ tutte le deadline sono rispettate.
+\end{itemize}
+In questo caso EDF fa anche meno preemption: una sola sull'iperperiodo ($H = 35$), contro le cinque di RM. Non sempre i due schedule sono diversi: nel Self-assessment 15 coincidono.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u2-rm-vs-edf.png}
+    \caption{RM ed EDF su A ($C = 2, T = 5$) e B ($C = 4, T = 7$); i triangoli segnano le preemption. Con RM, $A_2$ interrompe $B_1$ a 5 e $B_1$ manca la deadline 7. Con EDF, $B_1$ ($d = 7$) tiene la CPU contro $A_2$ ($d = 10$) e nessuna deadline salta.}
+\end{figure}
+
+\subsubsection*{5. In sovraccarico: chi paga?}
+Se $U > 1$ (nella realtà, spesso un task che dura più del suo WCET) qualcuno mancherà la deadline: conta \emph{chi}. Con A (1, 3), B (2, 4), C (2, 6), $U = 7/6 = 1.167$:
+\begin{itemize}
+    \item \textbf{RM}: manca le deadline solo C, il meno importante; A e B non sono mai in ritardo. Il danno resta confinato ai task a priorità bassa, che si scelgono in fase di progetto: degradazione \textbf{graceful}.
+    \item \textbf{EDF}: la prima deadline salta più tardi (C a 12), ma poi mancano tutti, A, B e C. Un job in ritardo ha una deadline ormai passata, quindi più vicina di tutte: resta il più ``urgente'' e ritarda gli altri, che a loro volta vanno in ritardo. È l'\textbf{effetto domino}.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u2-overload.png}
+    \caption{Sovraccarico ($U = 1.167$) su due iperperiodi; le croci sono le deadline mancate. RM confina il danno a C, la priorità più bassa; con EDF i job in ritardo tengono le loro deadline vicine e ritardano tutti gli altri (effetto domino).}
+\end{figure}
+
+\paragraph*{RM o EDF?}
+\begin{center}
+    \small
+    \begin{tabular}{l p{5.5cm} p{5.5cm}}
+        \hline
+        & \textbf{RM} & \textbf{EDF} \\
+        \hline
+        priorità & fissa, dal periodo $T$, decisa una volta & dinamica, dalla deadline $d$, per ogni job \\
+        test esatto & RTA, qualche iterazione per task & $U \le 1$ \\
+        CPU usabile & fino a $U_{lub}(n)$ ($\ge 69\%$), di più se RTA lo conferma & fino al 100\% \\
+        implementazione & qualsiasi scheduler a priorità, cioè ogni RTOS & calcolare $d$ a ogni rilascio e tenere i pronti ordinati \\
+        sovraccarico & prevedibile: saltano le priorità basse & effetto domino: può saltare chiunque \\
+        \hline
+    \end{tabular}
+\end{center}
+Si sceglie \textbf{RM} quando l'insieme passa il bound o RTA, o quando un eventuale sovraccarico deve colpire solo task noti e meno importanti; \textbf{EDF} quando RM fallisce, $U \le 1$ e il kernel lo supporta. Nonostante sia ottimo, EDF nei prodotti si vede poco: i sistemi safety-critical vanno \textbf{certificati} sulla carta, e lì conta la \textbf{prevedibilità} più dell'efficienza. Auto, aerei, treni e dispositivi medici usano spesso il timeline scheduling, molti prodotti RM; qualcuno preferisce una CPU più potente con un algoritmo meno efficiente ma più prevedibile.
+
+\subsubsection*{6. Job aperiodici: niente periodo, niente garanzie}
+Un job \textbf{aperiodico} (\emph{one-shot}) arriva una volta sola, in un istante non noto a priori: un tasto premuto, un messaggio dalla rete, un allarme. Ha un tempo di esecuzione $C$ e spesso una deadline. Senza periodo crolla tutto l'apparato dell'Unità 1: $U = \sum C/T$ e il termine $\lceil R/T_j \rceil C_j$ di RTA hanno bisogno di $T$. Non si può \emph{garantire} niente; si può solo cercare di essere \textbf{il meno possibile in ritardo}. I problemi sono due, ben distinti:
+\begin{itemize}
+    \item \textbf{solo job one-shot}, tutti noti (arrivo $a$, $C$, $D$): rispettare le deadline o essere il meno in ritardo possibile. Algoritmi di \textbf{Jackson} e \textbf{Horn}, qui sotto;
+    \item \textbf{insiemi misti}, task periodici hard più job aperiodici che arrivano quando vogliono: tenere tutte le deadline periodiche e servire presto gli aperiodici. È l'Unità 3.
+\end{itemize}
+I job one-shot da soli si scrivono in maiuscolo (A), come in \texttt{schedsim}.
+
+\paragraph*{Lateness.} Per un job che arriva in $a$, ha deadline relativa $D$ e assoluta $d = a + D$, e finisce in $f$:
+\begin{itemize}
+    \item $L = f - d$: con $L \le 0$ la deadline è rispettata, con $L > 0$ il job è in ritardo di $L$ unità;
+    \item $L_{max} = \max L$ su tutti i job: $L_{max} \le 0$ vuol dire che \textbf{ogni} deadline è rispettata, cioè che lo schedule è fattibile. Se qualcuno deve per forza fare tardi, un $L_{max}$ piccolo tiene comunque tutti vicini alla loro deadline.
+\end{itemize}
+Da qui la regola pratica del corso: l'\textbf{hard} real-time si realizza con task \textbf{periodici}; agli aperiodici resta il \textbf{soft} real-time.
+
+\subsubsection*{7. Dare un nome al problema: $\alpha \,|\, \beta \,|\, \gamma$}
+Prima di scegliere un algoritmo bisogna dire con precisione quale problema si risolve. I libri usano tre campi:
+\begin{itemize}
+    \item $\alpha$, la \textbf{macchina}: quanti processori. Nel corso sempre $\alpha = 1$.
+    \item $\beta$, le \textbf{caratteristiche dei job}, il campo più importante: preemption ammessa (\texttt{preem}) oppure no (\texttt{no preem}); job che arrivano tutti nello stesso istante (\texttt{sync}) oppure in istanti qualsiasi (campo vuoto). Ogni combinazione è un problema diverso, con un algoritmo diverso.
+    \item $\gamma$, l'\textbf{obiettivo} da minimizzare: $L_{max}$ (la lateness massima, cioè rispettare le deadline), $\sum f_i$ (la somma dei tempi di fine), $\sum Late_i$ (il numero di job in ritardo).
+\end{itemize}
+Su una CPU, due problemi capitano davvero, ed entrambi minimizzano $L_{max}$:
+\begin{itemize}
+    \item $1 \,|\, \textit{sync} \,|\, L_{max}$: un sistema tranquillo riceve all'improvviso una \textbf{raffica} di job insieme (telecamera, radar e infrarossi di un'auto vedono lo stesso ostacolo e alzano tre interrupt). Lo risolve \textbf{Jackson}.
+    \item $1 \,|\, \textit{preem} \,|\, L_{max}$: gli interrupt arrivano uno alla volta, in istanti qualsiasi, ognuno con la sua deadline. Lo risolve \textbf{Horn}.
+\end{itemize}
+
+\subsubsection*{8. Jackson: Earliest Due Date (EDD)}
+Tutti i job arrivano a 0. \textbf{Regola}: eseguirli uno dopo l'altro in ordine di deadline non decrescente (a parità, lettera più bassa), ognuno fino alla fine.
+\begin{itemize}
+    \item Sono già tutti lì a 0, quindi la preemption non servirebbe a niente: EDD decide solo l'\textbf{ordine}, prima di partire.
+    \item \textbf{Teorema di Jackson}: EDD è \textbf{ottimo} per $L_{max}$, nessun altro ordine fa meglio.
+    \item Conseguenza pratica: se EDD dà $L_{max} > 0$, \textbf{qualsiasi} ordine manca almeno una deadline. L'insieme non è fattibile, e serve una CPU più veloce.
+\end{itemize}
+
+\paragraph*{Perché è ottimo (lo scambio).} Prendi un ordine qualsiasi in cui un job X con deadline \emph{più lontana} gira subito prima di un job Y con deadline \emph{più vicina}, e scambiali. La coppia finisce nello stesso istante di prima e gli altri job non si spostano. Y ora finisce prima, quindi migliora. X finisce dove prima finiva Y, ma ha una deadline più lontana di quella di Y: il suo ritardo è al massimo quello che aveva Y prima. Quindi lo scambio non fa mai crescere $L_{max}$. A forza di scambi si arriva all'ordine EDD senza mai peggiorare.
+
+\paragraph*{Il trucco per l'esame: la tabellina cumulativa.} Senza preemption, la fine di ogni job è la somma delle durate fino a lui. Basta una tabella: ordina per deadline, fai le somme progressive, sottrai. Esempio, tutti a 0: A ($C = 1, d = 2$), B ($C = 2, d = 5$), C ($C = 1, d = 4$), D ($C = 4, d = 8$), E ($C = 2, d = 6$).
+\begin{center}
+    \small
+    \begin{tabular}{l | c c c c c}
+        \hline
+        ordine EDD & A & C & B & E & D \\
+        \hline
+        durata $C$ & 1 & 1 & 2 & 2 & 4 \\
+        fine $f$ (somma progressiva) & 1 & 2 & 4 & 6 & 10 \\
+        deadline $d$ & 2 & 4 & 5 & 6 & 8 \\
+        $L = f - d$ & $-1$ & $-2$ & $-1$ & 0 & \textbf{2} \\
+        \hline
+    \end{tabular}
+\end{center}
+\texttt{schedule=ACBBEEDDDD}, $L_{max} = 2$, \texttt{feasible=no}, \texttt{first\_miss=D@8}. Controllo al volo: il lavoro totale è 10 unità e nessuna deadline supera 8, quindi chi gira per ultimo finisce a 10 in ritardo, in qualsiasi ordine.
+
+\subsubsection*{9. Horn: EDF sui job}
+I job arrivano in istanti qualsiasi e si possono interrompere. \textbf{Regola}: a ogni arrivo e a ogni fine, gira il job pronto con la deadline assoluta più vicina; un nuovo job interrompe chi gira solo se ha una deadline \textbf{strettamente} più vicina. È EDF applicato ai job one-shot.
+\begin{itemize}
+    \item \textbf{Primo passo, sempre}: calcolare le deadline assolute $d = a + D$. Le tabelle degli esercizi spesso danno la $D$ \emph{relativa}: usarla al posto di $d$ è l'errore più comune.
+    \item \textbf{Teorema di Horn}: EDF è ottimo per $L_{max}$ (stesso ragionamento dello scambio, applicato ai singoli slot).
+    \item Se tutti arrivano a 0 non c'è mai preemption, e Horn dà lo stesso schedule di Jackson.
+    \item La preemption serve: un job urgente può arrivare mentre gira un job lungo. Senza preemption e con arrivi qualsiasi il problema diventa molto più difficile.
+\end{itemize}
+\paragraph*{Esempio.} A ($a = 0, C = 1, d = 2$), B ($a = 0, C = 2, d = 5$), C ($a = 2, C = 2, d = 4$), D ($a = 3, C = 2, d = 10$), E ($a = 6, C = 2, d = 9$); qui le deadline sono già assolute.
+\begin{itemize}
+    \item $t = 0$: pronti A ($d = 2$) e B ($d = 5$): gira A; a 1 tocca a B.
+    \item $t = 2$: arriva C ($d = 4$), più urgente di B ($d = 5$): C interrompe B.
+    \item $t = 3$: arriva D ($d = 10$), lontano: C continua.
+    \item $t = 4$: C finisce; B ($d = 5$) prima di D ($d = 10$); B finisce a 5, D gira a 5.
+    \item $t = 6$: arriva E ($d = 9$), più urgente di D ($d = 10$): E interrompe D, gira 6--8, poi D finisce a 9.
+\end{itemize}
+\texttt{schedule=ABCCBDEED}: $L_A = -1$, $L_B = 0$, $L_C = 0$, $L_D = -1$, $L_E = -1$, quindi $L_{max} = 0$: tutte le deadline rispettate. Per implementarlo basta la lista dei job pronti, tenuta ordinata per deadline oppure scorsa tutta a ogni decisione: con i 10--20 task di un sistema embedded costa pochissimo.
+
+
+\subsection{Unità 3}
+
+\paragraph*{L'idea.} In un sistema vero convivono \textbf{task periodici} (anelli di controllo con deadline hard, l'Unità 1) e \textbf{job aperiodici} (eventi: un pulsante, un messaggio, un guasto; arrivo ignoto). L'obiettivo è doppio: le deadline dei periodici restano \textbf{garantite}, e gli aperiodici devono essere serviti \textbf{presto}, cioè con un tempo di risposta $R = f - a$ piccolo. Il corso usa un'impostazione semplice:
+\begin{itemize}
+    \item periodici con RM, tutti rilasciati a 0, $D = T$;
+    \item aperiodici serviti \textbf{first come, first served} (a parità di arrivo, lettera più bassa), con le deadline ignorate;
+    \item aperiodici in \textbf{minuscolo} (a), periodici in \textbf{maiuscolo} (A), come in \texttt{schedsim};
+    \item tre soluzioni, in ordine di complessità e di prestazioni: background, polling server, deferrable server.
+\end{itemize}
+
+\subsubsection*{1. Background: gli avanzi}
+\textbf{Regola}: un aperiodico gira \textbf{solo quando nessun periodico è pronto}. Ci sono due code: quella dei periodici (con priorità RM) e quella degli aperiodici (FCFS), servita solo quando la prima è vuota. Un rilascio periodico interrompe subito l'aperiodico che sta girando. Per implementarlo non serve quasi niente: il \textbf{task idle}, che gira proprio quando non c'è altro da fare, legge la coda degli aperiodici e li esegue.
+\begin{itemize}
+    \item \textbf{Pro}: semplicissimo, nessun parametro nuovo. Lo schedule dei periodici è \textbf{identico} a quello di RM senza aperiodici, quindi tutti i test dell'Unità 1 restano validi così come sono.
+    \item \textbf{Contro}: l'aperiodico prende quello che avanza. Con $U$ vicino a 1 (e una CPU si compra per usarla) aspetta moltissimo, senza tempo idle aspetta per sempre, e in generale non c'è alcun limite. Va bene solo per job soft o non real-time.
+\end{itemize}
+\paragraph*{Il metodo più veloce.} Siccome il background non tocca i periodici: disegna prima lo schedule RM come se gli aperiodici non esistessero, poi riempi i punti (gli slot idle) con gli aperiodici, in ordine di arrivo e solo dopo il loro arrivo. Esempio: A ($C = 2, T = 6$), B ($C = 4, T = 10$), a (arriva a 2, $C = 1$), b (arriva a 12, $C = 2$). RM lascia idle gli slot 8, 9, 16 e 17:
+\begin{verbatim}
+    time  0         10        20
+        |.........|.........|...
+    A     ##....##....##....##....
+    B     ..####....##..##....####
+    a     ........#...............
+    b     ................##......
+    CPU   AABBBBAAa.BBAABBbbAABBBB
+\end{verbatim}
+$R_a = 9 - 2 = 7$ per un job da 1 unità, $R_b = 18 - 12 = 6$. Per servire prima gli aperiodici \emph{e} garantire comunque i periodici bisogna riservare loro del tempo: un \textbf{server}.
+
+\subsubsection*{2. L'idea del server}
+Un \textbf{server} è un finto task periodico, schedulato da RM come gli altri, che invece di eseguire codice suo esegue gli aperiodici. Ha un periodo $T_s$ e, al posto del WCET, un \textbf{budget} (capacità) $C_s$: quanto tempo può dedicare agli aperiodici in ogni periodo. Come ogni task ha un utilizzo $U_s = C_s / T_s$. Regole comuni ai due server:
+\begin{itemize}
+    \item \textbf{Priorità}: quella RM data da $T_s$. Un $T_s$ corto vuol dire aperiodici serviti con priorità alta.
+    \item \textbf{Stesso periodo di un task}: il task è più importante, quindi il server conta come la lettera più alta. Se nessuno dei due sta girando gira prima il task; se il server sta \emph{già} girando, tiene la CPU (regola delle parità).
+    \item \textbf{Ricarica}: a $t = 0, T_s, 2T_s, \dots$ il budget torna a $C_s$. \textbf{Non si accumula}: con $C_s = 2$ ogni periodo parte con 2, mai con 3.
+    \item \textbf{Consumo}: il server gira solo se ha budget \emph{e} un aperiodico in coda; ogni slot costa 1. A budget 0 si ferma, anche se il job non è finito (a differenza di un job periodico, che gira fino alla fine).
+    \item Nello schedule uno slot del server si scrive con la lettera dell'aperiodico che sta eseguendo.
+\end{itemize}
+I due server differiscono \textbf{solo} in che cosa succede al budget quando non c'è niente da fare.
+
+\paragraph*{Consiglio pratico.} Sotto il Gantt aggiungi una riga \texttt{budget} con il budget all'inizio di ogni slot. Con la ricarica a ogni multiplo di $T_s$ e il consumo slot per slot, è il modo più sicuro per non perdere il conto.
+
+\subsubsection*{3. Polling server: usalo o perdilo}
+Il polling server perde il budget in due casi:
+\begin{itemize}
+    \item alla sua attivazione \textbf{non c'è nessun job in coda}: il budget va a 0 fino al periodo successivo, anche se un job arriva un'unità dopo;
+    \item la coda \textbf{si svuota} mentre resta del budget (il job era più corto): il resto si perde.
+\end{itemize}
+In pratica il polling server guarda la coda solo in due momenti, all'attivazione e quando finisce un job, e se la trova vuota il suo periodo è finito. Un job che arriva a metà periodo viene servito in quel periodo solo se il budget è ancora vivo, cioè se all'attivazione c'era qualcuno in coda e la coda non si è mai svuotata.
+
+\paragraph*{Esempio.} A ($C = 1, T = 4$), B ($C = 1, T = 8$), polling server $C_s = 1$, $T_s = 4$; a arriva a 1 con $C = 2$, b arriva a 9 con $C = 1$. Priorità: A e il server hanno lo stesso periodo, e A vince la parità; B è ultimo.
+\begin{verbatim}
+    time    0         10
+          |.........|.....
+    A       #...#...#...#...
+    B       .#........#.....
+    a       .....#...#......
+    b       .............#..
+    CPU     AB..Aa..AaB.Ab..
+    budget  0000110011001100
+\end{verbatim}
+\begin{itemize}
+    \item $t = 0$: coda vuota, il budget va a 0. a arriva a 1 e deve aspettare il periodo successivo: gli slot 2 e 3 restano idle.
+    \item $t = 4$: budget 1, a in coda. A vince la parità e gira a 4; a gira a 5 e consuma il budget, ma gli manca ancora un'unità.
+    \item $t = 8$: budget 1, a ancora in coda. A gira a 8, a a 9 e finisce a 10. b arriva a 9, ma il budget di questo periodo è già finito.
+    \item $t = 12$: A, poi b a 13.
+\end{itemize}
+$R_a = 10 - 1 = 9$, $R_b = 14 - 9 = 5$.
+
+\subsubsection*{4. Deferrable server: il budget si conserva}
+Il deferrable server \textbf{tiene il budget} fino alla fine del periodo, anche quando non ha niente da fare, e serve un aperiodico \textbf{in qualsiasi momento} finché il budget non è finito: un job appena arrivato può interrompere subito un task meno importante. A ogni inizio periodo il budget torna a $C_s$, non si somma a quello avanzato. Tutto il resto (parametri, priorità, parità) è uguale al polling.
+
+\paragraph*{Lo stesso esempio.}
+\begin{verbatim}
+    time    0         10
+          |.........|.....
+    A       #...#...#...#...
+    B       ..#.......#.....
+    a       .#...#..........
+    b       .........#......
+    CPU     AaB.Aa..AbB.A...
+    budget  1100110011001111
+\end{verbatim}
+\begin{itemize}
+    \item $t = 0$: il budget resta 1. A gira; a 1 arriva a, il server ha budget e priorità più alta di B: a gira subito.
+    \item $t = 4$: ricarica a 1; A vince la parità, a gira a 5 e finisce a 6.
+    \item $t = 9$: b arriva e trova il budget del periodo 8--12 ancora intatto: gira subito.
+    \item $t = 12$: ricarica, ma non c'è niente da servire; il budget resta inutilizzato e a 16 tornerebbe comunque a 1, non a 2.
+\end{itemize}
+$R_a = 5$ e $R_b = 1$, contro 9 e 5 del polling. Sull'esempio delle slide, A ($C = 1, T = 4$), B ($C = 2, T = 6$), server $C_s = 2$, $T_s = 5$, con quattro aperiodici, la media dei tempi di risposta scende da 4.25 (polling) a 2.00 (deferrable). Il deferrable è un po' più complicato da implementare (va svegliato a ogni arrivo di un aperiodico), ma usa molto meglio il tempo riservato.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u3-polling-vs-deferrable.png}
+    \caption{Il budget dei due server per un solo job a che arriva a 2: il polling server ha già perso il budget a 0, quindi a aspetta il periodo successivo; il deferrable server lo serve subito.}
+\end{figure}
+
+\subsubsection*{5. Il prezzo del deferrable: l'esecuzione back-to-back}
+Il deferrable può spendere il budget alla \textbf{fine} di un periodo e subito dopo il budget nuovo all'\textbf{inizio} del periodo successivo: fino a $2C_s$ unità di fila, cosa che un vero task periodico non fa mai. Esempio: A ($C = 3, T = 6$), server $C_s = 2$, $T_s = 4$ (più importante di A), a arriva a 2 e b a 4, entrambi con $C = 2$.
+\begin{itemize}
+    \item \textbf{Deferrable}: a gira 2--4 con il budget del primo periodo, b gira 4--6 con quello del secondo. A, interrotto a 2, finisce a 7: deadline 6 mancata.
+    \item \textbf{Polling}: il budget si perde a 0, a gira a 4--6 e b a 8--10. Nessuna deadline mancata, ma $R_a = 4$ e $R_b = 6$ invece di 2 e 2.
+\end{itemize}
+Per questo, nell'analisi, il deferrable \textbf{non} si comporta come un normale task periodico ($C_s$, $T_s$): disturba i task meno importanti più del dovuto, e il suo test deve essere più severo.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\textwidth]{images/week-06/w6-u3-back-to-back.png}
+    \caption{Esecuzione back-to-back: il deferrable spende il budget di un periodo alla sua fine (2--4) e quello nuovo all'inizio del successivo (4--6), 4 unità di fila, e $A_1$ manca la deadline a 6. Il polling evita il problema, ma risponde più tardi.}
+\end{figure}
+
+\subsubsection*{6. Test e dimensionamento dei server}
+Il polling server è un task periodico in più, quindi gli si potrebbe applicare Liu--Layland con $n + 1$ task (il deferrable no, per via del back-to-back). C'è però un test migliore, in forma di \textbf{prodotto} (detto iperbolico), che tiene separati il carico già presente e il server. Si calcola
+\[
+P = \prod_{i=1}^{n} (U_i + 1) \qquad \text{solo sui task periodici, \textbf{senza} il server}
+\]
+e si confronta con un lato destro che dipende solo da $U_s$:
+\begin{center}
+    \small
+    \begin{tabular}{l c c}
+        \hline
+        & \textbf{test} & \textbf{server più grande ammesso} \\
+        \hline
+        polling & $P \le \dfrac{2}{U_s + 1}$ & $U_{s,max} = \dfrac{2 - P}{P}$ \\[2ex]
+        deferrable & $P \le \dfrac{U_s + 2}{2U_s + 1}$ & $U_{s,max} = \dfrac{2 - P}{2P - 1}$ \\[1ex]
+        \hline
+    \end{tabular}
+\end{center}
+\begin{itemize}
+    \item A sinistra c'è il carico dei periodici, già noto; a destra lo spazio che resta con un server di dimensione $U_s$. Più grande è il server, più piccolo è il lato destro.
+    \item Entrambi i test sono solo \textbf{sufficienti}: se falliscono, non si sa.
+    \item La curva del deferrable è più \textbf{bassa} di quella del polling (coincidono solo per $U_s = 0$ e $U_s = 1$): è il prezzo del back-to-back.
+    \item $U_{s,max}$ è dove la retta $P$ incontra la curva: basta porre il test con l'uguale e ricavare $U_s$. Per il deferrable: $P(2U_s + 1) = U_s + 2 \Rightarrow U_s(2P - 1) = 2 - P \Rightarrow U_s = (2 - P)/(2P - 1)$.
+\end{itemize}
+
+\paragraph*{Come si dimensiona.} Regola pratica: $T_s$ = il periodo \textbf{più corto} (il server ha la priorità più alta e perde solo la parità con quel task), poi $C_s$ = il più grande \textbf{intero} $\le U_{s,max} \cdot T_s$ (arrotondamento per \emph{difetto}, mai per eccesso).
+
+\paragraph*{Esempio.} A ($C = 1, T = 4$), B ($C = 1, T = 8$): $U = 0.375$, $P = 1.25 \times 1.125 = 1.406$.
+\begin{itemize}
+    \item \textbf{Polling}: $U_{s,max} = 0.594 / 1.406 = 0.422$; con $T_s = 4$, $C_s \le 1.69$, quindi $C_s = 1$. Verifica: $U_s = 0.250$, lato destro $2/1.25 = 1.600 \ge 1.406$: garantito.
+    \item \textbf{Deferrable}: $U_{s,max} = 0.594 / 1.812 = 0.328$; $C_s \le 1.31$, quindi $C_s = 1$. Verifica: lato destro $2.25/1.5 = 1.500 \ge 1.406$: garantito.
+\end{itemize}
+A volte il deferrable non ce la fa dove il polling sì: con A ($C = 1, T = 6$), B ($C = 2, T = 9$) e un server $C_s = 2$, $T_s = 6$ si ha $P = 1.426$ e $U_s = 0.333$; il polling passa ($1.426 \le 1.500$), il deferrable no ($1.426 > 1.400$, non si sa). Risposte più rapide si pagano con un budget garantito più piccolo. Può anche succedere che nessun budget intero passi: con A ($C = 1, T = 4$), B ($C = 2, T = 6$) il polling ha $U_{s,max} = 0.200$, e con $T_s = 4$ servirebbe $C_s \le 0.8$. Infine, il test a prodotto non accetta mai meno di Liu--Layland, e spesso accetta di più.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.88\textwidth]{images/week-06/w6-u3-server-bounds.png}
+    \caption{I due test dei server in funzione di $U_s$. Un insieme passa se il suo $P = \prod (U_i + 1)$ sta sotto la curva; $U_{s,max}$ è il punto in cui la retta $P$ incontra la curva: 0.200 (polling) e 0.143 (deferrable) per l'esempio delle slide, 0.422 e 0.328 per l'esercizio.}
+\end{figure}
+
+\subsubsection*{7. Perché la teoria non basta: le fonti di imprevedibilità}
+Tutti i test del capitolo assumono che $C$ sia un vero limite superiore (il WCET) e che nient'altro rubi la CPU. Un sistema reale deve essere \textbf{prevedibile}: i suoi tempi devono essere limitati in anticipo. Cinque meccanismi dell'hardware e del sistema operativo aggiungono ritardi che il task set non mostra. Per ognuno ci sono tre strade: eliminarlo, limitarlo, oppure sommarlo a $C$.
+\begin{center}
+    \small
+    \begin{tabular}{p{2.3cm} p{5.8cm} p{5.3cm}}
+        \hline
+        \textbf{fonte} & \textbf{che cosa fa} & \textbf{rimedio} \\
+        \hline
+        DMA & divide con la CPU il bus verso l'unica memoria: la CPU aspetta (un blocco intero in \emph{burst}, una parola alla volta in \emph{cycle stealing}) & bus a fette di tempo fisse; nei sistemi davvero critici niente DMA, i trasferimenti li fa la CPU \\
+        cache & hit e miss hanno tempi molto diversi; ogni preemption distrugge la località (su un PowerPC, WCET +33\%) & disabilitarla o bloccarla, oppure usare un WCET più largo; ogni CPU può marcare la memoria come non cacheable \\
+        interrupt & l'ISR interrompe qualsiasi task, e quanti interrupt arrivano in una finestra è difficile da limitare & ISR cortissima che sveglia un task con la sua priorità, oppure il dispositivo trattato come aperiodici serviti da un server \\
+        system call & una sezione del kernel non interrompibile blocca anche il task più importante: i task non sono più indipendenti & limitarne la durata e rendere il kernel \textbf{preemptible} \\
+        gestione della memoria & paginazione e allocazione dinamica hanno tempi che dipendono dallo stato della memoria & allocazione statica all'avvio, niente paginazione, niente ricorsione né cicli illimitati \\
+        \hline
+    \end{tabular}
+\end{center}
+Lo scratch-OS, da questo punto di vista, è perfetto: niente memoria dinamica, tutto allocato sulla carta e mai cambiato. La morale: \textbf{i test valgono quanto il $C$ che ci metti dentro}. Se $C$ non è un WCET sicuro, non dimostrano niente.
+
+\subsubsection*{8. Il metodo per l'esercizio d'esame}
+Nella prima parte dell'esame c'è \textbf{sempre} un esercizio di scheduling, su uno qualsiasi degli algoritmi delle settimane 5 e 6; l'anno scorso valeva circa 4--5 punti (l'esame è in revisione). Non è difficile, ma sotto stress ci si confonde: serve un metodo che funzioni anche a cervello spento. L'iperperiodo è piccolo (16, 20 o 25 unità, mai 100) e le regole sono ricopiate nel testo, quindi non vanno imparate a memoria: vanno \emph{allenate}, per non perdere tempo a ricordarle.
+\begin{enumerate}
+    \item \textbf{Leggi l'insieme}: quale algoritmo? Task periodici ($C$, $T$), job one-shot ($a$, $C$, $D$), aperiodici, un server? Segna le chiavi richieste.
+    \item \textbf{Prima i test}, poi il disegno: $U$; se $U > 1$ ti fermi (a meno che il Gantt sia chiesto comunque). RM: Liu--Layland, e RTA se non decide. EDF: $U \le 1$. Server: $P$ contro il lato destro, e $U_{s,max}$. Job one-shot: le deadline assolute $d = a + D$.
+    \item \textbf{Ordine di priorità}, scritto una volta sola. RM: periodo più corto prima; il server dal suo $T_s$. EDF e Horn: deadline assoluta più vicina. Jackson: l'ordine EDD.
+    \item \textbf{Disegna slot per slot}, su un iperperiodo o sull'orizzonte dato, fermandoti a ogni rilascio, fine di un job e inizio di un periodo del server, e applicando le regole. Scrivi il Gantt e la stringa, un carattere per unità di tempo.
+    \item \textbf{Leggi i risultati} dal Gantt: $f$, $R = f - a$, $L = f - d$, la prima deadline mancata. Devono essere coerenti con i test: per un task RM che rispetta la deadline, il valore di RTA è la fine del suo primo job.
+    \item \textbf{Scrivi il file} \texttt{chiave=valore}, una per riga; a casa lo controlli con \texttt{schedsim check}.
+\end{enumerate}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{images/week-06/w6-u3-exam-method.png}
+    \caption{Il metodo per l'esercizio di scheduling, con le convenzioni che decidono gli slot.}
+\end{figure}
+
+\paragraph*{Le chiavi delle risposte.} \texttt{U} si scrive come frazione (\texttt{5/6}) o con tre decimali (\texttt{0.833}); una lateness negativa tiene il segno (\texttt{L\_B=-2}).
+\begin{center}
+    \small
+    \begin{tabular}{l p{10.6cm}}
+        \hline
+        \textbf{algoritmo} & \textbf{chiavi tipiche} \\
+        \hline
+        RM & \texttt{schedule}, \texttt{U}, \texttt{bound} (Liu--Layland, tre decimali), \texttt{R\_<task>} per ogni task, \texttt{feasible}, \texttt{first\_miss} \\
+        EDF & \texttt{schedule}, \texttt{U}, \texttt{feasible}, \texttt{first\_miss} (bound e RTA sono test di RM, qui non si chiedono) \\
+        Jackson, Horn & \texttt{schedule}, \texttt{L\_<job>} per ogni job, \texttt{Lmax}, \texttt{feasible}, \texttt{first\_miss} \\
+        background & \texttt{schedule}, \texttt{U}, \texttt{bound}, \texttt{R\_<task>} dei periodici e degli aperiodici, \texttt{feasible}, \texttt{first\_miss} \\
+        polling, deferrable & \texttt{schedule}, \texttt{U}, \texttt{Us}, \texttt{P}, \texttt{bound} (il lato destro del test del server), \texttt{Usmax}, \texttt{R\_<job>} degli aperiodici, \texttt{feasible}, \texttt{first\_miss} \\
+        \hline
+    \end{tabular}
+\end{center}
+Se la domanda chiede solo alcune chiavi, a casa si controlla con \texttt{-{}-keys} (per esempio \texttt{-{}-keys U,bound}): senza, \texttt{check} si aspetta anche quelle non chieste.
+
+\paragraph*{Le regole che decidono uno slot.}
+\begin{itemize}
+    \item \textbf{Parità} di priorità o di deadline: chi sta girando tiene la CPU; se nessuno dei pari gira, vince la lettera più bassa.
+    \item \textbf{RM, stesso periodo}: la lettera più bassa ha la priorità più alta.
+    \item \textbf{Server}: priorità RM dal suo $T_s$; con lo stesso periodo di un task perde la parità (conta come la lettera più alta), a meno che stia già girando.
+    \item \textbf{Polling}: perde il budget se all'attivazione non c'è nessun aperiodico in coda, e appena la coda si svuota.
+    \item \textbf{Deferrable}: tiene il budget fino a fine periodo; a ogni inizio periodo torna a $C_s$, senza accumulo.
+    \item \textbf{Aperiodici} (background o server): first come, first served.
+    \item Un job in ritardo \textbf{continua} fino alla fine; si riporta la prima deadline mancata. In RTA, se $R$ supera $D$, si riporta il primo valore sopra $D$.
+\end{itemize}
+
+\paragraph*{Gli errori classici.}
+\begin{itemize}
+    \item Dimenticare che lo slot $t$ finisce a $t + 1$.
+    \item Disegnare con $U > 1$ invece di fermarsi.
+    \item Scrivere ``non fattibile'' perché $U$ supera il bound di Liu--Layland: sopra il bound \emph{non si sa}, decide RTA.
+    \item In RTA: moltiplicare prima di arrotondare, o contare il job rilasciato esattamente in $R$.
+    \item In EDF: interrompere chi gira per una deadline \emph{uguale}.
+    \item In Horn: usare la $D$ relativa al posto di $d = a + D$.
+    \item Nei server: mettere il server dentro $P$, arrotondare $C_s$ per eccesso, sommare il budget avanzato a quello nuovo.
+    \item Nel polling: servire nello stesso periodo un job arrivato dopo che il budget era già perso.
+\end{itemize}
+
+\paragraph*{Come allenarsi.}
+\begin{itemize}
+    \item Il \textbf{self-assessment} della settimana 6 (su Git, non valutato e non da consegnare): problemi d'esame con soluzione, per ogni algoritmo.
+    \item Il foglio \texttt{course-material/\allowbreak exercises/\allowbreak scheduling.md}: 22 esercizi, due per ogni algoritmo delle settimane 5 e 6, con le soluzioni nascoste.
+    \item Esercizi nuovi generati dallo strumento (comando qui sotto, con \texttt{<alg>} = \texttt{rm}, \texttt{edf}, \texttt{polling}, \dots); lo stesso seed dà sempre lo stesso esercizio, e \texttt{-{}-solution} aggiunge il file delle risposte.
+\end{itemize}
+\begin{lstlisting}[language=bash]
+python3 schedsim.py generate <alg> --difficulty medium --seed N
+\end{lstlisting}
+Il metodo: prima su carta, senza guardare niente; poi \texttt{check}; \texttt{explain} solo per trovare l'errore. All'esame lo strumento non c'è: il Gantt va saputo disegnare \textbf{a mano}, slot per slot.
+
+\paragraph*{La lezione.} Sulla carta l'algoritmo migliore è EDF, ma nei prodotti vince quello che si può \emph{certificare}: timeline e RM, più prevedibili. Le garanzie vere esistono solo per i task periodici con un WCET noto; il resto si serve al meglio, o lo si chiude dentro un server con un budget. E tutto regge solo se $C$ è davvero il caso peggiore: DMA, cache, interrupt, system call e memoria dinamica sono lì apposta per smentirlo. Con questo lo scheduling è finito: la prossima settimana lo scratch-OS riceve un ultimo meccanismo, semplicissimo, per sincronizzare i task, e poi si passa a FreeRTOS.
