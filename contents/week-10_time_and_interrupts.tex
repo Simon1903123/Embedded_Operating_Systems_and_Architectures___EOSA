@@ -1,0 +1,1471 @@
+\chapter{Time and interrupts in an RTOS}
+% Pagine ad altezza naturale in questo capitolo (come nelle week 8 e 9): l'impostazione precedente
+% viene salvata qui e ripristinata in fondo al capitolo.
+\makeatletter\let\wixSavedTextTop\@texttop\let\wixSavedTextBottom\@textbottom\makeatother
+\raggedbottom
+
+\section{Where we are}
+In week 3 you wrote interrupt handlers by hand, for a kernel where no task ever blocks on a device. In weeks 8 and 9 your tasks blocked on semaphores and queues, but only \textbf{other tasks} woke them. This week puts the two together: a handler that \textbf{wakes a task}. With this week four weeks are left, and they mostly go back to topics already met while building the scratch OS (interrupts first), to see them again in FreeRTOS: integrating interrupts in a real application is not only writing a handler, it must be done in a careful way.
+\begin{itemize}
+    \item \textbf{Unit 1, Time and interrupts} (on paper): how a hardware timer works and how to compute its reload value, how to choose the rate of the tick, what interrupt latency is made of, why a handler should be short, and which interrupts may call the kernel.
+    \item \textbf{Unit 2, Interrupts that wake tasks}: a UART handler that passes bytes to a task, a timer handler that wakes a task, and what happens when a handler has a priority that the kernel does not allow.
+    \item \textbf{Unit 3, Software timers and tickless idle}: the timers that FreeRTOS builds in software on top of the tick, why their callbacks must never block, and how the kernel stops the tick to save energy.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-where-we-are.png}
+    \caption{Week 3 had handlers without blocking tasks; weeks 8 and 9 had blocking tasks woken only by tasks. Week 10 joins the two, and adds time: hardware timers, the tick, software timers.}
+\end{figure}
+The week had two lectures: the first (25 November) covered Units 1 and 2, the second (26 November) Unit 3. The slides of Unit 3 were slightly changed after the first lecture; these notes use the new version. The professor was very clear about the exam: interrupts and timers are \textbf{for sure} in a question of the first part, and the program to write in the second part (for those without the project) \textbf{always} uses timers, ``because they are probably one of the most important features that you have in FreeRTOS''. The calculations of Unit 1 are exercises that can be given at the exam too.
+
+\section{Unit 1 - Time and interrupts}
+The whole unit is on paper. The goal: compute the values of a timer, choose a tick rate, add up a latency, and choose the priority of an interrupt. The professor started from timers for a reason: they are so important in embedded systems that you use them directly, as hardware of the board (this lecture), and commercial operating systems also build a \textbf{software layer} on top of them, as FreeRTOS does (Unit 3).
+
+\subsection{A hardware timer}
+A \textbf{timer} is a counter driven by a clock: at every clock cycle it moves by one, so counting cycles measures time, with \textbf{no CPU work} while it counts. In hardware it is a small device: basically one register, where you load an initial value, and a very small logic that decrements it at every clock cycle. When the value reaches 0 the timer \textbf{expires}, and it raises an interrupt (if that is enabled). What happens next depends on how it is programmed:
+\begin{itemize}
+    \item a \textbf{one-shot} timer counts once from the preloaded value down to 0, raises one interrupt, and stops;
+    \item a \textbf{periodic} timer (also called auto-reload) goes back to the original value when it reaches 0, and starts counting again. The hardware is a bit more complex, because it must reload by itself.
+\end{itemize}
+These two behaviours are on every board the professor has seen in the last ten years.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-timer-waveform.png}
+    \caption{The counter of our timers goes down. A periodic timer reloads at 0 and goes on; a one-shot timer stops. The dashed line is a compare value: many timers raise a second event when the counter crosses it, but not the timers of this board.}
+\end{figure}
+\paragraph{Compare.} Some boards add one more feature: besides counting down to 0, you can set a \textbf{threshold} somewhere, and be notified (with another interrupt, for example) when the counter goes below it. Why is it useful? Sometimes you want to know that you are \textbf{close} to the deadline, to react in advance: if, when the time is over, you must take an action that itself takes time, the threshold lets you start it a bit earlier, and if you complete it in that interval, the timer reloads and goes on with no gap. It is also used to make a waveform on a pin. The timers of our board do not have it, and when you write software you are limited by the features of your board: to do something similar here, you would use a \textbf{shorter one-shot} timer, perform the action, and then reprogram the timer by hand.
+
+\subsection{The timers of this board}
+Both kinds count down at the board clock, \textbf{25 MHz}, so one count is 40 ns. This was measured in QEMU: 2,500,000 counts in 10 ticks of 10 ms.
+\begin{center}
+\small
+\begin{tabular}{P{0.17} P{0.33} P{0.33}}
+    \hline
+     & \textbf{TIMER0, TIMER1} & \textbf{Dual timer} \\
+    \hline
+    \textbf{Address} & \texttt{0x40000000}, \texttt{0x40001000} & \texttt{0x40002000} \\
+    \textbf{Width} & 32 bits & 16 or 32 bits \\
+    \textbf{Prescaler} & none & $\div$\,1, $\div$\,16, $\div$\,256 \\
+    \textbf{One-shot} & no, always periodic & yes \\
+    \textbf{Interrupt} & IRQ 8, IRQ 9 & IRQ 10 \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{itemize}
+    \item \textbf{TIMER0} has the four registers met in week 3, where one of the examples already used it: \texttt{CTRL} (bit 0: run, bit 3: interrupt at 0), \texttt{VALUE}, \texttt{RELOAD}, and \texttt{INTSTATUS} (write 1 to clear the interrupt). They are \texttt{CMSDK\_TIMER\_TypeDef} in \texttt{bsp/board.h}.
+    \item \textbf{The dual timer} is a bit more powerful: its register works on 16 or 32 bits, it has a prescaler, and it can be periodic or one-shot. It sets its prescaler in bits 3 and 2 of its \texttt{CONTROL} register: \texttt{00} is $\div$\,1, \texttt{01} is $\div$\,16, \texttt{10} is $\div$\,256.
+\end{itemize}
+Every counter is memory mapped and programmed through its registers. Since week 3 the board support package gives names to all the bitmasks, so you do not need to remember the meaning of every bit: you read the mnemonic and understand what you are programming. But you still need to know how to program low-level hardware, and this stays the same when you move to FreeRTOS.
+
+\paragraph{The most important information in the table.} (A question to the class: given the topic of today, which is the most important information in this slide?) The \textbf{interrupt numbers}. Each of these devices talks to the software through an interrupt: to use it you write a handler, and the number tells you which entry of the \textbf{vector table} must hold the address of that handler. The vector table is defined in the \textbf{startup file}. FreeRTOS has a startup file and a linker script very similar to the ones written in the first weeks; the main difference is that the FreeRTOS startup file is written in C, where the vector table is an \textbf{array} with one entry per interrupt. The scratch OS had it in assembly ``only because I wanted to teach you how to write assembly code''. Unit 2 opens this file.
+
+\subsection{The prescaler}
+A timer is a register connected to a clock source. A 16-bit register can count about 65,000 steps, the largest number it can represent; multiply by the period of the clock, and you get the \textbf{longest time} that timer can measure. With a clock of 1 ms, for example, it would be $2^{16}$ ms. But the clock of a board is usually fast, so even with 32 bits the interval you can measure can be short. So hardware designers often put a small module between the clock of the board and the clock of the counter: a \textbf{prescaler}. It divides the clock before the counter: the counter gets fewer counts per second, so the same number of bits reaches a longer period, in larger steps.
+
+The prescaler is itself a tiny counter. With $\div$\,16 it counts the clock cycles from 0 to 15, and every time it wraps around it sends one pulse to the real counter: the real counter moves once every 16 clock cycles. That is why prescalers are usually \textbf{powers of two}: $\div$\,16 is a 4-bit counter, $\div$\,256 an 8-bit one. A prescaler of 1 means that the board clock goes straight to the counter.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-prescaler-chain.png}
+    \caption{With $\div$\,16, the prescaler sends one pulse every 16 clock cycles, and the counter moves by one at each pulse: one count lasts $16 \times 40$ ns $= 640$ ns.}
+\end{figure}
+For our board\footnote{In class the period of one cycle came out as 14 ns, and the longest 32-bit period as 161.8 s. At 25 MHz one cycle is $1 / 25{,}000{,}000$ s $= 40$ ns, as the slide says, and $2^{32} \times 40$ ns $= 171.8$ s. The 2.62 ms said in class for 16 bits is right ($65{,}536 \times 40$ ns). Later, the step of $\div$\,16 was also read as 614 ns: it is 640 ns.}:
+\begin{center}
+\small
+\begin{tabular}{c c c c c}
+    \hline
+    \textbf{Prescaler} & \textbf{Counter rate} & \textbf{One count} & \textbf{Longest, 16 bits} & \textbf{Longest, 32 bits} \\
+    \hline
+    $\div$\,1 & 25 MHz & 40 ns & 2.62 ms & 171.8 s \\
+    $\div$\,16 & 1.5625 MHz & 640 ns & 41.9 ms & 45.8 min \\
+    $\div$\,256 & 97.656 kHz & 10.24 $\mu$s & 671 ms & 12.2 h \\
+    \hline
+\end{tabular}
+\end{center}
+Read one row: with $\div$\,16 the counter moves at $25\text{ MHz} / 16 = 1.5625$ MHz, so one count is 640 ns; in 16 bits it holds 65,536 counts, which is $65{,}536 \times 640$ ns $= 41.9$ ms. With $\div$\,256 and 32 bits you can count up to hours.
+
+\paragraph{The drawback.} (A question to the class: what is the drawback of using a prescaler? After a few wrong answers: ``Who said precision? Look at the third column.'') The \textbf{resolution} of the time measurement gets worse. One count is 40 ns with the direct clock, 640 ns with $\div$\,16, 10.24 $\mu$s with $\div$\,256. With the direct clock you can measure 40 ns, 80 ns, 120 ns; anything in between is too fine for that timer. With $\div$\,16 the step becomes 640 ns: you can measure longer periods, but you cannot measure them with the 40 ns step any more. ``For me, you have more resolution when the step is shorter'', like measuring a distance in millimetres rather than in kilometres. So, with a timer that works on 16 or 32 bits, you have two options: a \textbf{short counter with a high prescaler}, fine as long as you do not need much precision, or a \textbf{long counter with no prescaler}, which gives more precision. Prescalers are on many boards because many times you need to measure very long periods, but be careful: \textbf{when you prescale, you sacrifice the resolution of your system}.
+
+(A student asked whether the prescaler values are fixed.) Yes, by the hardware: when you buy a board, the specifications say which prescalers each timer has. You cannot choose, say, 100; some boards let you program the prescaler too, but it is really hardware dependent.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-range-vs-step.png}
+    \caption{Each prescaler trades step for range. Both axes are logarithmic: from $\div$\,1 to $\div$\,256 the step and the longest period both grow 256 times. The green square is SysTick (24 bits, no prescaler), which comes back in Unit 3.}
+\end{figure}
+
+\subsection{How we solve a calculation}
+Computing the initial value of a counter, to measure for example exactly 20 ms, looks like a trivial exercise, but it often creates confusion, so it is worth practising. Every calculation in this unit is done in the same four steps:
+\begin{enumerate}
+    \item \textbf{Formula}: the formula or rule you use, with the data and their units.
+    \item \textbf{Substitute}: the numbers in the formula, one operation per line.
+    \item \textbf{Check}: does the value fit in the counter? Did you round? Is the unit right? Is it plausible?
+    \item \textbf{Answer}: one sentence with the result and its unit.
+\end{enumerate}
+At the exam the steps count, not only the final number.
+
+\subsection{Reading the reload formula}
+The counter goes from RELOAD down to 0, so it passes through \textbf{RELOAD + 1} values: you start counting, and you get the interrupt only when you reach 0, so there is one extra count. Each value lasts \emph{prescaler} clock cycles, and each cycle lasts $1/\textit{clock}$ seconds (the specifications of a board usually give the frequency, not the period). So:
+\[
+    \textit{period} = \frac{(\textit{RELOAD} + 1) \times \textit{prescaler}}{\textit{clock}}
+\]
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-reload-plus-one.png}
+    \caption{With RELOAD $= 3$ the counter shows 3, 2, 1 and 0: four values, so one period is four counts. The QEMU measurement confirms it: RELOAD $= 999$ gives 25,000 interrupts per second, $25{,}000{,}000 / 1{,}000$.}
+\end{figure}
+We know the period we want, and we need RELOAD. To make it simple, call RELOAD + 1 \textbf{counts}, and read the formula in two moves:
+{\verbatimscriptsize
+\begin{verbatim}
+counts = period × clock / prescaler      (how many values the counter must pass through)
+RELOAD = counts - 1                      (the value to write in the register)
+\end{verbatim}}
+\begin{center}
+\small
+\begin{tabular}{P{0.13} P{0.4} P{0.35}}
+    \hline
+    \textbf{Symbol} & \textbf{Meaning} & \textbf{Here} \\
+    \hline
+    period & time between two interrupts, in seconds & what we want \\
+    clock & cycles per second & 25,000,000 Hz: one cycle is 40 ns \\
+    prescaler & cycles for each count & 1 for TIMER0; 1, 16 or 256 for the dual timer \\
+    \hline
+\end{tabular}
+\end{center}
+On the dual timer the register is called \texttt{LOAD}. One thing that is very important, as in physics: \textbf{the units}. You cannot mix seconds, milliseconds, microseconds and nanoseconds in the same equation: convert everything to the same unit first (here, seconds and hertz).
+
+\subsection{Example 1: TIMER0 every 50 ms}
+\textbf{Question}: what value of RELOAD makes TIMER0 raise an interrupt every 50 ms?
+{\verbatimscriptsize
+\begin{verbatim}
+1. Formula      counts = period × clock,  RELOAD = counts - 1     (TIMER0 has no prescaler)
+2. Substitute   period = 50 ms = 0.050 s
+                counts = 0.050 s × 25,000,000 Hz = 1,250,000
+                RELOAD = 1,250,000 - 1 = 1,249,999
+3. Check        TIMER0 has 32 bits: the value fits.  (1,249,999 + 1) × 40 ns = 50 ms
+4. Answer       RELOAD = 1,249,999
+\end{verbatim}}
+This is the value \texttt{RELOAD\_50MS} that \texttt{apps/timerisr.c} uses in Unit 2. (A question to the class: could a 16-bit counter be used?) Every time you get the final number, ask: \textbf{does this number fit in my counter?} It must be representable in binary with the bits of the counter. 1,249,999 needs 21 bits ($2^{20} = 1{,}048{,}576$ is smaller), so only a 32-bit counter can hold it.
+
+\subsection{Example 2: the dual timer in 16 bits, every 100 ms}
+With a prescaler everything works the same way: counts $=$ period $\times$ clock $/$ prescaler. \textbf{Question}: which prescaler and which \texttt{LOAD} give 100 ms, and what is the real period?
+{\verbatimscriptsize
+\begin{verbatim}
+1. Formula      counts = period × clock / prescaler    A 16-bit counter holds at most 65,536 counts
+2. Substitute   try the prescalers from the smallest:
+                ÷ 1:    0.100 × 25,000,000         = 2,500,000 counts    too many
+                ÷ 16:   0.100 × 25,000,000 / 16    =   156,250 counts    too many
+                ÷ 256:  0.100 × 25,000,000 / 256   =     9,765.6 counts  it fits
+                a register holds a whole number: round to 9,766
+                LOAD = 9,766 - 1 = 9,765
+3. Check        real period = 9,766 × 256 / 25,000,000 = 100.004 ms: 4 µs longer than asked
+4. Answer       prescaler ÷ 256, LOAD = 9,765, real period 100.004 ms
+\end{verbatim}}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-prescaler-fit.png}
+    \caption{Counts needed for 100 ms (left) and for 1 s (right), on a logarithmic axis, against the 16-bit limit. For 100 ms only $\div$\,256 fits; for 1 s nothing fits.}
+\end{figure}
+\paragraph{Rounding.} When you do the math you get a real number, but a timer can only be programmed with whole numbers, so you must round. Up or down is not very important, because either way you commit an error: use normal rounding (from .5 up, to the higher number; below, to the lower one)\footnote{In class the professor said that in this example he had ``simply truncated''. The slide in fact rounds 9,765.6 up to 9,766 counts, and that is where 100.004 ms comes from. Truncating would give 9,765 counts, \texttt{LOAD} $= 9{,}764$, and $9{,}765 \times 256 / 25{,}000{,}000 = 99.994$ ms: about 6 $\mu$s short instead of 4 $\mu$s long.}. Here we do not measure exactly 100 ms but 100.004 ms. ``You may say, okay, it is only four microseconds'': it depends on the application. If it needs microsecond precision, that is a significant error; if it needs millisecond precision, it is more than enough. Very simple, but it has a real impact when you design real systems.
+
+\textbf{Take the smallest prescaler that fits}: it has the smallest step, so the smallest rounding error.
+
+\subsection{Try it on paper: timers}
+The clock is 25 MHz, so one count is 40 ns. ``It is important that you remember this equation'': as long as you know every element but one, you can compute the missing one.
+
+\needspace{4\baselineskip}
+\paragraph{1. What value of RELOAD gives TIMER0 a period of 1 ms? And of 20 ms?}
+{\verbatimscriptsize
+\begin{verbatim}
+Formula      counts = period × clock,  RELOAD = counts - 1     (TIMER0 has no prescaler)
+1 ms         0.001 s × 25,000,000 Hz =  25,000 counts    RELOAD =  24,999
+20 ms        0.020 s × 25,000,000 Hz = 500,000 counts    RELOAD = 499,999
+Check        both fit in 32 bits
+Answer       RELOAD = 24,999 for 1 ms, and 499,999 for 20 ms
+\end{verbatim}}
+
+\needspace{4\baselineskip}
+\paragraph{2. You want 1 s from the dual timer in 16 bits. Which prescaler do you use?} Start from the smallest prescaler and go up, until the value fits in 16 bits.
+{\verbatimscriptsize
+\begin{verbatim}
+Counts needed    1 s × 25,000,000 = 25,000,000; a 16-bit counter holds at most 65,536
+÷ 1              25,000,000 counts                      too many
+÷ 16             25,000,000 / 16  = 1,562,500 counts    too many
+÷ 256            25,000,000 / 256 =    97,656 counts    too many (more than 65,536)
+Answer           none of them
+\end{verbatim}}
+``And this is when your professor was really bad at the exam'': the correct answer for this kind of problem is that \textbf{there is no solution}. There is no way to measure 1 s with the dual timer in 16 bits, even with $\div$\,256. Use the 32-bit mode, or a software counter on top: for example 10 interrupts of 100 ms.
+
+\needspace{4\baselineskip}
+\paragraph{3. What is the longest period of the dual timer in 16 bits?} This time the unknown is the period, and the count is known: the longest period uses the most counts ($2^{16} = 65{,}536$) and the largest prescaler ($\div$\,256).
+{\verbatimscriptsize
+\begin{verbatim}
+Formula      period = counts × prescaler / clock
+Substitute   65,536 × 256 / 25,000,000 = 16,777,216 / 25,000,000 = 0.671 s
+Answer       671 ms
+\end{verbatim}}
+
+\needspace{4\baselineskip}
+\paragraph{4. SysTick has 24 bits and no prescaler. What is its longest period?} The same exercise, with a timer size different from those of our board.
+{\verbatimscriptsize
+\begin{verbatim}
+Substitute   2^24 = 16,777,216 counts,   16,777,216 / 25,000,000 = 0.671 s
+Check        the same as question 3, because 65,536 × 256 = 2^16 × 2^8 = 2^24
+Answer       671 ms
+\end{verbatim}}
+This number comes back in Unit 3.
+
+\paragraph{Why the details matter.} If you write embedded software and want to measure an interval with a timer, you must be able to compute the right value. If you forget the $-1$, with no prescaler you commit an error of one count, 40 ns; with $\div$\,256 the same mistake is $40 \text{ ns} \times 256 = 10.24\ \mu$s. Even a small mistake can be a significant error.
+
+\subsection{The tick rate: resolution against overhead}
+Timers have been in use since the first weeks: both the scratch OS and FreeRTOS use one to create the \textbf{system tick}, a periodic timer interrupt\footnote{In class: ``I think we use timer zero''. Both use \textbf{SysTick}, the 24-bit timer inside the Cortex-M3 core: the scratch OS programmed it in week 3, and FreeRTOS programs it in its port (\texttt{xPortSysTickHandler}, Unit 2). TIMER0 stays free for the application, as \texttt{timerisr} shows.}. Its rate is \texttt{configTICK\_RATE\_HZ}, and ours is 100 Hz: one tick is 10 ms, the value the professor gave since the scratch OS, and, he said, what you get by default when you download FreeRTOS. Now that we know how timers work, we can reason on the choice: why not 5 ms? Why not 1 $\mu$s? It is a trade-off, with three elements to consider when you design a system:
+\begin{itemize}
+    \item \textbf{Resolution.} The kernel measures time only in whole ticks: with a tick of 10 ms, the resolution of the system is 10 ms, and a system that must measure 10.5 ms will not work with it. If you need a very fine resolution, you need a shorter tick.
+    \item \textbf{Timing jitter.} Events and calls arrive between two ticks, and the tick also sets the \textbf{reaction time} of the system: if the tick is 10 ms and something that the kernel handles at the tick arrives 1 ms after it, it waits 9 ms for the next one\footnote{This holds for everything the kernel measures in ticks: delays, timeouts, software timers. An event signalled by an interrupt, with the yield at the end of the handler, does not wait for the tick (Unit 2).}. So \texttt{vTaskDelay( n )} sleeps between $n - 1$ and $n$ ticks (below), and \texttt{vTaskDelay( 1 )} may last almost nothing.
+    \item \textbf{Overhead.} Every time the timer fires there is an interrupt, with all the actions needed to serve it, even when there is nothing to do. The first two elements push towards a shorter tick; this one makes you pay for it:
+\end{itemize}
+\begin{center}
+\fbox{\parbox{0.8\textwidth}{\centering CPU used by the tick $=$ time of the handler $\times$ tick rate}}
+\end{center}
+\begin{center}
+\small
+\begin{tabular}{c c c}
+    \hline
+    \textbf{Tick rate} & \textbf{One tick} & \textbf{Handler of 5 $\mu$s uses} \\
+    \hline
+    100 Hz & 10 ms & 0.05\% of the CPU \\
+    1 kHz & 1 ms & 0.5\% \\
+    10 kHz & 100 $\mu$s & 5\% \\
+    100 kHz & 10 $\mu$s & 50\% (said in class) \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-tick-overhead.png}
+    \caption{The cost of the tick grows with its rate, for a handler of 5 $\mu$s and of 10 $\mu$s (logarithmic axes). At 100 kHz a handler of 10 $\mu$s would take the whole CPU.}
+\end{figure}
+You may get a system with enough resolution for your tasks, where most of the CPU is wasted serving the tick interrupt. This is a serious problem in real-time design, because the requirements conflict: the application designer asks for microsecond resolution, and the CPU is not fast enough for a tick of 100 $\mu$s. So: \textbf{choose the slowest tick that gives the resolution you need}, and use a hardware timer for anything shorter than a few ticks.
+
+\subsection{Example: the CPU used by the tick}
+\textbf{Question}: the tick handler takes 5 $\mu$s. What fraction of the CPU does it use with a tick of 1 kHz?
+{\verbatimscriptsize
+\begin{verbatim}
+1. Formula      CPU used = time of the handler × ticks per second
+                (seconds of CPU spent in the handler, in each second)
+2. Substitute   5 µs = 0.000005 s,   1 kHz = 1,000 ticks per second
+                0.000005 s × 1,000 / s = 0.005 = 0.5%
+3. Check        one tick is 1 ms = 1,000 µs, and 5 µs / 1,000 µs = 0.5%: same result
+4. Answer       the tick uses 0.5% of the CPU
+\end{verbatim}}
+Ten times the tick rate means ten times the cost: 5\% at 10 kHz, 0.05\% at 100 Hz.
+
+\subsection{How long does \texttt{vTaskDelay( n )} sleep?}
+\texttt{vTaskDelay( n )} waits for $n$ tick interrupts, and it does not know where, inside a tick, you called it. The first of the $n$ interrupts may come at once.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-vtaskdelay.png}
+    \caption{The same \texttt{vTaskDelay( 2 )} sleeps almost 2 ticks if called just after a tick, and a little more than 1 if called just before one. \texttt{vTaskDelay( 4 )} sleeps between 30 and 40 ms.}
+\end{figure}
+So the sleep is between $n - 1$ and $n$ ticks. To sleep \textbf{at least} a time $T$, the shortest case must be long enough:
+\[
+    (n - 1) \times \textit{tick} \geq T \quad\Rightarrow\quad n = \left\lceil T / \textit{tick} \right\rceil + 1
+\]
+For at least 30 ms with a tick of 10 ms: $30 / 10 = 3$, so $n = 3 + 1 = 4$, which sleeps between 30 and 40 ms.
+
+\subsection{Interrupt latency}
+Before writing code, the professor reasoned on how an interrupt service routine must be written, starting from the time it takes to react. Everything starts from a \textbf{hardware device} that creates an event: one of the interrupt lines is asserted, and from then on a kind of timer starts, because we need to react. \textbf{Interrupt latency} is the time from the device event to the first line of the handler; with deferred work (below) we also want the time to the first line of the \textbf{task}. It is made of parts, each with its own cause:
+\begin{itemize}
+    \item \textbf{Masked time.} The kernel can mask interrupts: even if the hardware gives the signal, the interrupt waits while the kernel runs a critical section with interrupts masked (or while a handler of higher priority runs). (A question to the class: where did the scratch OS mask interrupts?) For example during the context switch: it comes from an interrupt, and it must not be interrupted. How do you measure this part? Look at every function of the OS that masks interrupts, and take the longest: that is your worst case, because the interrupt may arrive just after it starts. Example: 500 cycles $= 20\ \mu$s.
+    \item \textbf{Hardware entry.} The interrupt is like an exception: before jumping to the handler, the Cortex-M3 saves 8 registers on the stack and fetches the vector, in \textbf{12 cycles}, 0.48 $\mu$s with our clock. It is a fixed overhead: you know it, you cannot remove it, and you always pay it.
+    \item \textbf{The handler.} Its length depends on the code you write in it. Example: 200 cycles, 8 $\mu$s.
+    \item \textbf{The context switch} back to a task, the woken one. It depends on the context switch routine. Example: 100 cycles, 4 $\mu$s.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-latency.png}
+    \caption{The parts of the latency, at 25 MHz (one cycle is 40 ns). The masked time is the largest part here, and it is the one the programmer controls.}
+\end{figure}
+\paragraph{Example: adding up a latency.} \textbf{Question}: at 25 MHz, the interrupt is masked for 500 cycles, the hardware entry takes 12, the handler 200 and the switch 100. What is the latency to the handler, and to the task?
+{\verbatimscriptsize
+\begin{verbatim}
+1. Formula      latency = sum of the parts that happen before, in cycles;   1 cycle = 40 ns
+2. Substitute   to the first line of the handler:  masked + entry
+                500 + 12 = 512 cycles           512 × 40 ns = 20,480 ns = 20.48 µs
+                to the first line of the task:  add handler + switch
+                512 + 200 + 100 = 812 cycles    812 × 40 ns = 32,480 ns = 32.48 µs
+3. Check        the task starts after the handler: 32.48 µs is larger than 20.48 µs
+4. Answer       20.48 µs to the handler, 32.48 µs to the task
+\end{verbatim}}
+
+\subsection{Deferred interrupt processing}
+The time to the task can become quite long, especially if the handler is complex. A long handler is bad: while it runs, no task runs, and interrupts of lower or equal priority wait, so their latency grows. We need a different way of handling interrupts, to avoid adding too much time there. The solution is a technique called \textbf{deferred interrupts}, and the idea is very simple: whatever the interrupt needs to do is \textbf{not written in the handler}, but in a dedicated task at the application level.
+\begin{itemize}
+    \item \textbf{The handler} does only what cannot wait: it clears the interrupt, takes the data from the device, and wakes the task.
+    \item \textbf{The task} does the work. You create it and immediately block it, so it waits for somebody to wake it up; the handler becomes only the thing that, at each interrupt, wakes the corresponding task.
+\end{itemize}
+Example (the first one of Unit 2): we type letters on the keyboard and print them on screen. You do not write the instructions that print on screen in the handler: you write them in an application task.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-deferred.png}
+    \caption{Top: the handler does all the work, B stops, and a second interrupt of the same level waits until it ends. Bottom: each handler is a few instructions, P does the work at priority 2, and the second interrupt is served at once.}
+\end{figure}
+(A question to the class: why is this a good idea?) The handler is a reaction of the hardware, ``totally out of control of our scheduler'', so we keep it as short as possible. The corresponding action is given to a \textbf{task}, and a task is \textbf{scheduled}: if the work is very important, we give the task a very high priority, and the scheduler reacts immediately; but we can position it anywhere. Then we do the schedulability analysis of weeks 5 to 9, and we know whether things work or not: the complexity of the interrupt has moved into a regular task, which follows the normal flow of the system. The task has a priority like any other work, it can block, and more urgent tasks can preempt it.
+
+\subsection{Calling the kernel from a handler: the \texttt{FromISR} functions}
+This is very nice in theory, but it has a few problems in the implementation, and this is why it is explained now, with FreeRTOS: we need something in the OS to make it work. If part of the work moves from the handler to a task, the handler and the task must \textbf{synchronize} or \textbf{communicate}, and the OS offers system calls for that: semaphores, notifications, queues\footnote{In class the list of options also included a mutex. A FreeRTOS mutex cannot be used from a handler: it has an owner and priority inheritance (week 9), which mean something only for tasks, and \texttt{xSemaphoreGiveFromISR} must not be used on it. From a handler use a binary or counting semaphore, a notification, a queue or a stream buffer.}. The task side is a normal task, so everything works there. But the handler runs in \textbf{kernel mode}: it is part of the kernel, and if it calls a system call, the kernel is calling the kernel.
+
+What is the problem? Suppose the handler writes a value in a queue, and the task, when scheduled, takes it. From last week: \texttt{xQueueSend} \textbf{can block}, when the queue is full. But the handler is a kernel routine: blocking it means blocking the kernel, that is, the entire operating system. Hence the rule: ``you never, never, never call a kernel function inside a kernel function''\footnote{More precisely: never call the \textbf{task} version of the API from a handler. The \texttt{FromISR} functions are kernel functions too, written on purpose to be called there.}.
+
+Since an interrupt is exactly the case where you sometimes need it, when you design a kernel you write \textbf{different versions} of the same functions, safe to be executed in a handler. In FreeRTOS they have the name of the normal API with \texttt{FromISR} at the end:
+\begin{center}
+\small
+\begin{tabular}{P{0.4} P{0.45}}
+    \hline
+    \textbf{From a task} & \textbf{From a handler} \\
+    \hline
+    \texttt{xQueueSend( q, \&item, timeout )} & \texttt{xQueueSendFromISR( q, \&item, \&woken )} \\
+    \texttt{xSemaphoreGive( s )} & \texttt{xSemaphoreGiveFromISR( s, \&woken )} \\
+    \texttt{vTaskNotifyGive( task )} & \texttt{vTaskNotifyGiveFromISR( task, \&woken )} \\
+    \hline
+\end{tabular}
+\end{center}
+The twin differs in two ways:
+\begin{itemize}
+    \item \textbf{It never blocks.} When a task waits, the kernel puts it to sleep and runs another task. A handler has no task to put to sleep, so the \texttt{FromISR} functions have \textbf{no timeout}: they succeed at once or fail. If you try \texttt{xQueueSendFromISR} on a full queue, the function returns with an error, and you never block.
+    \item \textbf{It tells you about a wake-up.} An operation on a structure shared by several tasks may wake up another task. Imagine: the background task, with a very low priority, is running; an interrupt arrives, and its handler writes a value in a queue, safely. If you do nothing else, at the end of the handler you go back to the original task, because this is how an interrupt works. But writing in the queue may have woken a task that was waiting on it, with a priority \textbf{higher} than the interrupted one. You do not want to go back to the background and wait for the next tick, until the scheduler notices that a more urgent task is ready: you would waste a lot of time. So every \texttt{FromISR} call has one more parameter, a flag: it is set to true when the call succeeds and, because of it, a task more urgent than the interrupted one is now ready. At the end of the handler you use it to call the scheduler immediately, so that the return does not go back to the original task but to the new one. You write this code in Unit 2.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-yield.png}
+    \caption{The handler makes P ready. Without the yield, it returns to B and P waits for the next tick; with \texttt{portYIELD\_FROM\_ISR( woken )}, P runs as soon as the handler ends.}
+\end{figure}
+\paragraph{What goes wrong with the normal version.} The kernel can be interrupted, a system call can be interrupted, and a data structure can be damaged; for every function there are many catastrophic things that can happen. ``I don't want you to remember and understand every single catastrophic action [\dots] Just remember it's totally forbidden.'' And it is so bad that most of the time, if you make this mistake, you see \textbf{no error}: the system works, and fails only in a few corner cases, ``when all the planets align''. If it is the braking system of your car, you may find out when the car crashes.
+
+\subsection{Why not every interrupt may call the kernel}
+The kernel keeps its lists in memory: the tasks that are ready, and the tasks that wait on a queue. To change a list it needs a few instructions that nobody may interrupt: a \textbf{critical section}, where it masks interrupts, that is, makes the CPU ignore them until the section ends.
+\begin{enumerate}
+    \item A task calls \texttt{xQueueSend}. The kernel enters a critical section and starts to change the list of the queue.
+    \item An interrupt arrives in the middle. If it is not masked, its handler runs now, and calls \texttt{xQueueSendFromISR}.
+    \item The handler changes the same list while it is half changed: the list is damaged, and the system fails later, in a way that is hard to find.
+\end{enumerate}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-list-race.png}
+    \caption{One way a list breaks. The task has linked B to C but not yet A to B; the handler inserts D after A; the task then links A to B, and D is no longer reachable from the head.}
+\end{figure}
+So the kernel masks the interrupts that may call it. But masking all of them would delay the very urgent interrupts: there are interrupts so critical that you cannot afford any delay in serving them, and even a \texttt{FromISR} call would be a delay. There are several ways to handle this limitation; FreeRTOS sets a \textbf{threshold}, a priority level. Interrupts above it are never delayed by the kernel, and must not use it at all: every \texttt{FromISR} function checks the priority of the running interrupt with an assertion, and if it is above the threshold the system stops (Unit 2). Interrupts at the threshold or below may call the \texttt{FromISR} functions.
+
+\subsection{Which interrupts may call the kernel?}
+The limit is \texttt{configMAX\_SYSCALL\_INTERRUPT\_PRIORITY}, in \texttt{FreeRTOSConfig.h}. Ours is 191, \texttt{0xBF}, which is \textbf{level 5}, because only the top 3 bits of a priority count on our Cortex-M3. A lower number is \textbf{more urgent}: ``above the limit'' means a smaller number.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-nvic-levels.png}
+    \caption{Left: the eight levels, the most urgent at the top, and the limit of the kernel between levels 4 and 5. Right: a priority is one byte, and only its top 3 bits are implemented: \texttt{0xBF} and \texttt{0xA0} are the same level, 5.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{Levels 0 to 4, above the limit}: the kernel never masks them, so they never wait for it. They must not call the kernel at all, not even the \texttt{FromISR} functions: an interrupt there could arrive in the middle of a change to the lists, and change them too. In the professor's words, ``every level from zero to four is critical and cannot be masked''.
+    \item \textbf{Levels 5 and 6}: the handler may call the \texttt{...FromISR} functions. The kernel masks them during its critical sections.
+    \item \textbf{Level 7}: the kernel's own interrupts, the tick and PendSV. The kernel sets them with \path{configKERNEL_INTERRUPT_PRIORITY}, which is 255.
+\end{itemize}
+When you configure FreeRTOS on a board, this threshold is one of the parameters you choose: ``never go below 5'' here, but you can move it higher or lower, depending on how you see the priorities of your interrupts.
+
+\textbf{The default priority of an interrupt is 0, the most urgent level.} So you must always set it before you use the kernel in a handler. In \texttt{bsp/board.h}, \texttt{IRQ\_PRIO\_LEGAL} is \texttt{0xC0}, level 6, and \texttt{IRQ\_PRIO\_TOO\_HIGH} is \texttt{0x20}, level 1.
+
+\subsection{Masking: PRIMASK and BASEPRI}
+The ARM CPU masks interrupts with two registers, both already met in the scratch OS. In week 3, \texttt{irq\_save} set \textbf{PRIMASK}, and PRIMASK masks every interrupt. FreeRTOS on the Cortex-M3 uses \textbf{BASEPRI} instead: this is how FreeRTOS manages masking and priorities inside (in its source, \texttt{portDISABLE\_INTERRUPTS()} is the function that masks, and on this port it writes BASEPRI).
+\begin{center}
+\small
+\begin{tabular}{P{0.3} P{0.26} P{0.34}}
+    \hline
+     & \textbf{PRIMASK (week 3)} & \textbf{BASEPRI} \\
+    \hline
+    \textbf{What it is} & 1 bit & a threshold, a priority value \\
+    \textbf{What it masks} & every interrupt & the levels at the threshold and below in urgency \\
+    \textbf{Who runs in a critical section} & nobody & the levels above the threshold \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-primask-basepri.png}
+    \caption{During a critical section. With PRIMASK every level waits; with BASEPRI at the limit, only levels 5, 6 and 7 wait, and levels 0 to 4 still run.}
+\end{figure}
+\begin{itemize}
+    \item A threshold is a line: BASEPRI $=$ level 5 means ``levels 5, 6 and 7 must wait''. \texttt{taskENTER\_CRITICAL()} writes the limit there, and levels 0 to 4 still run.
+    \item \textbf{An interrupt above the limit never waits for the kernel}, so its latency is small and constant. This is the reason to choose it, for very urgent work. The price is that it cannot call the kernel.
+    \item \textbf{An interrupt at the limit or below} may call \texttt{...FromISR}, and it can wait for the longest critical section of the kernel.
+\end{itemize}
+
+\subsection{Choosing the priority level of an interrupt}
+Ask two questions, in this order:
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u1-priority-decision.png}
+    \caption{The two questions. A handler that calls the kernel has no choice; one that does not may go above the limit, if it is so urgent that it cannot wait for a critical section.}
+\end{figure}
+\begin{itemize}
+    \item Always set the priority \textbf{before} you enable the interrupt: the default is 0, the most urgent level.
+    \item Level 7 is legal too, but the tick and PendSV use it, and a handler there could not preempt them: we do not use it.
+    \item A lower number is more urgent. In the register, level 6 is written \texttt{0xC0}, because only the top 3 bits count.
+\end{itemize}
+
+\subsection{Try it on paper: tick, latency and priorities}
+\needspace{4\baselineskip}
+\paragraph{1. A tick handler takes 10 $\mu$s. What fraction of the CPU does it use at 100 Hz, and at 2 kHz?}
+{\verbatimscriptsize
+\begin{verbatim}
+Formula      CPU used = handler time × ticks per second
+100 Hz       0.000010 s × 100   = 0.001 = 0.1%
+2 kHz        0.000010 s × 2,000 = 0.02  = 2%
+Check        at 100 Hz one tick is 10 ms, and 10 µs / 10 ms = 0.1%: same result
+Answer       0.1% at 100 Hz, and 2% at 2 kHz
+\end{verbatim}}
+
+\needspace{4\baselineskip}
+\paragraph{2. The tick is 10 ms. You want a task to sleep at least 25 ms. Which value do you give to \texttt{vTaskDelay}?}
+{\verbatimscriptsize
+\begin{verbatim}
+Rule         vTaskDelay( n ) sleeps between n - 1 and n ticks
+             (n - 1) × 10 ms >= 25 ms,  so n - 1 >= 2.5,  so n >= 3.5,  and n is whole: n = 4
+Check        n = 4 sleeps 30 to 40 ms; n = 3 sleeps 20 to 30 ms, and can be too short
+Answer       vTaskDelay( 4 )
+\end{verbatim}}
+
+\needspace{4\baselineskip}
+\paragraph{3. The clock is 25 MHz. The longest critical section is 300 cycles, the hardware entry 12, the handler 150 and the switch 88. What is the latency to the first line of the handler, and of the task?}
+{\verbatimscriptsize
+\begin{verbatim}
+To the handler   wait (critical section) + hardware entry
+                 300 + 12 = 312 cycles,         312 × 40 ns = 12,480 ns = 12.48 µs
+To the task      add the handler and the switch
+                 312 + 150 + 88 = 550 cycles,   550 × 40 ns = 22,000 ns = 22 µs
+Check            the longest critical section counts: the interrupt may arrive just after it starts
+Answer           12.48 µs to the handler, and 22 µs to the task
+\end{verbatim}}
+
+\needspace{4\baselineskip}
+\paragraph{4. A motor must stop within 1 $\mu$s of a signal. Its handler does not need the kernel. Which level do you choose, and why?} 1 $\mu$s is 25 cycles at 25 MHz, and a critical section of the kernel can be longer than that, so the handler must not wait for one: only levels 0 to 4, above the limit, are never masked by the kernel. The handler does not call the kernel, so it is allowed to be there. \textbf{Answer: a level from 0 to 4.}
+
+\paragraph{5. An interrupt at level 2 calls \texttt{xQueueSendFromISR}. What can go wrong?} Level 2 is above the limit (level 5), so the kernel does not mask it. A task is in the middle of changing a list of the kernel; the interrupt arrives, and its handler changes the same list; the list is damaged. \textbf{Answer: the kernel's lists can be corrupted.} With \texttt{configASSERT}, the kernel stops the program at that call, as Unit 2 shows.
+
+\section{Unit 1: summary}
+\begin{itemize}
+    \item A timer is a counter with a RELOAD value, and sometimes a prescaler: $\textit{RELOAD} = \textit{period} \times \textit{clock} / \textit{prescaler} - 1$. Check that it fits, round it, and take the smallest prescaler that fits. A prescaler buys range and costs resolution.
+    \item The tick rate trades resolution and jitter for overhead (handler time $\times$ rate), and \texttt{vTaskDelay( n )} sleeps between $n - 1$ and $n$ ticks.
+    \item Latency $=$ masked time $+$ hardware entry, to the handler; plus the handler and the switch, to the task.
+    \item A short handler \textbf{defers} the work to a task, which has a priority and enters the schedulability analysis. From a handler, only the \texttt{FromISR} functions: they never block, and they report a wake-up.
+    \item Only interrupts at the limit or below (levels 5 and 6 here) may call the kernel, and BASEPRI masks just those; levels 0 to 4 are never delayed by the kernel, and must not call it. The default level is 0: set it first.
+\end{itemize}
+
+\section{Unit 2 - Interrupts that wake tasks}
+After the theory, the second part of the lecture is coding: take everything about interrupts and put it into real applications. Commands are run in \texttt{freertos-labs/week-10/base/} if you write the code yourself, or in the solution folder if you only want to see it run.
+
+\subsection{FreeRTOS basics this week}
+The professor likes to use these examples to introduce functions and data structures not used in the previous weeks, such as the stream buffer. The API of the week:
+\begin{itemize}
+    \item \textbf{Handler template}: \texttt{BaseType\_t woken = pdFALSE;}, clear the device, a \texttt{...FromISR} call with \texttt{\&woken}, then \texttt{portYIELD\_FROM\_ISR( woken );}.
+    \item \textbf{Stream buffer}, a queue of bytes for one writer and one reader, a bit different from a queue but used in a similar way: \texttt{xStreamBufferCreate( size, trigger )}, \texttt{xStreamBufferSendFromISR( buffer, data, n, \&woken )}, \texttt{xStreamBufferReceive( buffer, data, n, timeout )}, from \texttt{"stream\_buffer.h"}. The \textbf{trigger} is how many bytes must be in the buffer before a waiting reader wakes up: the reader does not necessarily react at every byte.
+    \item \textbf{Notification from a handler}: \texttt{vTaskNotifyGiveFromISR( task, \&woken )}.
+    \item \textbf{Software timers} (Unit 3): \texttt{xTimerCreate( name, period, autoReload, id, callback )}, \texttt{xTimerStart( timer, wait )}, \texttt{xTimerReset( timer, wait )}, from \texttt{"timers.h"}.
+    \item \textbf{Who runs this code}: \texttt{pcTaskGetName( NULL )}.
+    \item \textbf{Course helpers}, in \texttt{bsp/board.h}: \texttt{nvic\_set\_priority( irq, priority )}, \texttt{nvic\_enable( irq )}, \texttt{timer0\_start( reload )}, \texttt{IRQ\_PRIO\_LEGAL}; and \texttt{uart\_rx\_enable()} in \texttt{bsp/uart.h}.
+    \item \textbf{New settings} in \texttt{FreeRTOSConfig.h}: \texttt{configUSE\_TIMERS} (the software timers), \texttt{configUSE\_TICK\_HOOK} (a function called at every tick), and \texttt{configUSE\_TICKLESS\_IDLE}, switched on with \texttt{DEMO=tickless}.
+\end{itemize}
+\paragraph{The API reference.} Many of these functions have several parameters: as an exercise, look them up. On the FreeRTOS website, go to Documentation, API reference, search the function, and read the meaning of every single parameter. That website will be available at the exam, so become familiar with searching it.
+
+\subsection{The week-10 folder}
+\texttt{week-10/base/} builds and boots: each program prints its banner, with the handlers and the task bodies still empty, each place at a marker comment. The build, the configuration, the board support, the trace module and the new helpers in \texttt{bsp/board.h} are ready. \texttt{week-10/solution/} is the finished code, with line-by-line comments; the kernel, \texttt{freertos-labs/FreeRTOS/Source/}, is the same as last week, and you never edit it. There are five programs in \texttt{apps/}: four are written in class, one is given.
+\begin{center}
+\small
+\begin{tabular}{l c P{0.5} l}
+    \hline
+    \textbf{Program} & \textbf{Unit} & \textbf{What it does} & \textbf{In class} \\
+    \hline
+    \texttt{uartrx} & 2 & A UART interrupt passes each received byte to a task through a stream buffer & we write it \\
+    \texttt{timerisr} & 2 & A timer interrupt every 50 ms wakes a task with a notification & we write it \\
+    \texttt{badprio} & 2 & The same handler at an illegal priority: the kernel stops it with an assertion & given, we run it \\
+    \texttt{swtimers} & 3 & Software timers: an LED blink, a beat, and a 3 s timeout reset by key presses & we write it \\
+    \texttt{tickless} & 3 & Counts the tick interrupts during a 2 s sleep, with and without tickless idle & we write it \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{lstlisting}[language=bash]
+    cd week-10/base
+    make APP=timerisr run                 # build and run one program (Ctrl-C quits QEMU)
+    make APP=badprio DEMO=fixed run       # build it with one variant
+\end{lstlisting}
+You choose the program with \texttt{APP} and a variant with \texttt{DEMO}; the valid \texttt{DEMO} words are \texttt{fixed}, \texttt{blocking} and \texttt{tickless}. All the programs run for ever, so you stop QEMU with \texttt{Ctrl-C}. The first lecture covered the first three programs: two are written in class, and the third, \texttt{badprio}, is an example with an illegal handler, ``just to show that if you write your handler in a bad way, you can have consequences''. What is new in the board support:
+\begin{itemize}
+    \item \textbf{\texttt{bsp/board.h} and \texttt{bsp/board.c}}: the registers of UART0, TIMER0 and the LEDs, the interrupt numbers \texttt{UART0RX\_IRQn} (0) and \texttt{TIMER0\_IRQn} (8), the two priorities, and the three helpers. \texttt{nvic\_set\_priority} writes one byte of the NVIC priority registers, \texttt{nvic\_enable} sets one bit of the NVIC enable register, and \texttt{timer0\_start} writes \texttt{RELOAD}, \texttt{VALUE} and \texttt{CTRL}.
+    \item \textbf{\texttt{bsp/startup.c}}: the vector table now has \texttt{UART0RX\_Handler} and \texttt{TIMER0\_Handler} (below).
+    \item \textbf{\texttt{bsp/hooks.c}}: \texttt{vApplicationTickHook} counts the tick interrupts in \texttt{ulTickHookCount}, and \texttt{vCountSleep} counts the sleeps of tickless idle in \texttt{ulSleepCount} (Unit 3).
+\end{itemize}
+
+\subsection{A handler in an RTOS}
+Three rules, and they apply to every handler that calls the kernel:
+\begin{enumerate}
+    \item \textbf{A legal priority}, set before the interrupt can fire.
+    \item \textbf{Only the \texttt{...FromISR} functions.} They never block: a handler is not a task, so it cannot sleep.
+    \item \textbf{Yield on exit.} The call says in \texttt{woken} whether it has made a task ready that is more urgent than the interrupted one. FreeRTOS has a function to call the scheduler, exactly like the scratch OS had: the \textbf{yield} function. In the professor's words, at the end of the handler ``you don't return, you call the scheduler''\footnote{More precisely, \texttt{portYIELD\_FROM\_ISR( woken )} does not jump into the scheduler. When \texttt{woken} is true it only sets the ``pending'' bit of PendSV; the handler then returns normally, and since PendSV is pending, the CPU runs it right after (without going back to the interrupted task first), and PendSV does the switch. See ``What the kernel does at an interrupt'' below.}: \texttt{portYIELD\_FROM\_ISR( woken )} asks for a context switch, which happens as soon as the handler ends. Without it, the woken task would wait for the next tick, up to 10 ms.
+\end{enumerate}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-templates.png}
+    \caption{The two halves of a deferred interrupt. The handler uses a \texttt{FromISR} call, the task the matching normal call: the pairs in the middle must match, or the task never wakes.}
+\end{figure}
+
+\subsection{The vector table, in C}
+To use an interrupt, first its handler must be in the vector table. This is already done, but it is worth a look: \texttt{bsp/startup.c} is the FreeRTOS startup designed for our board. The important data structure is the \textbf{vector table}: exactly as in the scratch OS, the linker script places it in memory, at address 0, where the CPU looks for it at reset; the only difference is that it is written in C, and in C a region of memory with consecutive addresses can be defined as an \textbf{array}. Each entry is the address of a handler. Most of them point to the default handler, and some to the hard fault handler, as in the scratch OS.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-vector-table.png}
+    \caption{Some entries of the vector table. IRQ $n$ is at word $16 + n$, so the UART receive interrupt (IRQ 0) is word 16 and TIMER0 (IRQ 8) is word 24, at offsets \texttt{0x40} and \texttt{0x60}.}
+\end{figure}
+Two entries matter this week:
+\begin{itemize}
+    \item \texttt{UART0RX\_Handler}, at the IRQ number of the UART receiver: called when there is a character ready to be read from the UART. It is a function that we write.
+    \item \texttt{TIMER0\_Handler}, the interrupt connected to TIMER0: whenever it fires, this function is called.
+\end{itemize}
+The table only tells the board ``when this interrupt comes, call that function''. Both names are declared \textbf{weak}: if a program does not write one of them, the name means \texttt{Default\_Handler}. If your board has other devices connected to other interrupts and you want to use them, this file is the entry point in FreeRTOS: edit it, and give a name to every interrupt you need.
+
+\subsection{Try it: bytes from the UART, the handler}
+\textbf{Requirement}: each byte that arrives raises an interrupt, and the handler moves it into a stream buffer. \texttt{xBytes} and \texttt{main} are given. In our setup the keyboard is connected to the UART: every key you press sends one byte to the UART of the board, and the UART raises its receive interrupt. Today we do not print the byte in the handler: we take every byte received and send it to a task, because we are implementing a \textbf{deferred} interrupt; the task will print. The goal is a handler that is generic, a template for the whole system. \texttt{UART0RX\_Handler} in \texttt{apps/uartrx.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+void UART0RX_Handler( void )
+{
+    BaseType_t woken = pdFALSE;                 /* 1. nothing more urgent to wake, so far */
+
+    CMSDK_UART0->INTSTATUS = UART_INT_RX;       /* 2. clear the interrupt */
+
+    while( CMSDK_UART0->STATE & UART_STATE_RXBF )
+    {
+        char c = ( char ) CMSDK_UART0->DATA;    /* 3. take one byte out of the UART */
+        xStreamBufferSendFromISR( xBytes, &c, 1, &woken );
+    }
+
+    portYIELD_FROM_ISR( woken );                /* 4. switch at once if needed */
+}
+\end{lstlisting}
+\paragraph{1. The variable \texttt{woken}.} When we finish serving the interrupt, we do not want to go back blindly to the original task, but to give control to the scheduler. To do that we must know whether one of the operations in the handler has woken another task, so we need a variable to store it. Its name is not important (\texttt{woken} here); its type is \texttt{BaseType\_t}. It starts as \texttt{pdFALSE}: after the handler, there is nothing more important to do than the original task. Then we pass it to every function that can change the scheduling: if one of them makes a more urgent task ready, it becomes true.
+
+\paragraph{2. Clear the interrupt, first.} We are here because the interrupt controller found a bit equal to 1 in the interrupt status of the device: this is how it knows there is an interrupt to serve. That bit stays 1 until \textbf{we} set it back to 0; if we do not, when we return it is still 1, and the interrupt fires again at once. So the first action in a handler is to reset the bit of the interrupt: it is a way to say ``I took care of it''. It is not automatic because there are situations where you cannot serve the interrupt now: you want to return, but keep track that it still has to be handled. How you clear it is totally hardware dependent. The board support package abstracts the board: every device is a data structure, and writing a field of it is a memory-mapped access to the device. Here \texttt{CMSDK\_UART0} has a register with the interrupt status, and writing \texttt{UART\_INT\_RX} resets it. Everything whose name starts with \texttt{CMSDK} is part of the board support package, which comes from the board provider: ``in your case, I was your board provider''; with a real board you usually get an SDK with all these low-level functions.
+
+\paragraph{3. Read every byte.} This is a read interrupt: it is raised every time something connected to the UART sends characters to it. While the handler runs, more bytes may arrive, so when you serve it the buffer of the UART may hold more than one byte. Two registers of the UART tell whether a byte is still waiting (\texttt{UART\_STATE\_RXBF}); the byte itself is in a memory-mapped register, \texttt{DATA}, and the while loop copies the bytes one by one. The buffer of the UART is a FIFO, so every read moves to the next byte. This part has nothing to do with interrupts: it is how you read from the UART of the board, and it is the same code as in week 3, moved into a handler.
+
+\paragraph{Where do we put the byte?} We are in a delicate situation: the system was scheduling tasks, we interrupted whatever it was doing, and we want to be very short. So we store the byte somewhere, and later a task uses it. There are many options. A global variable works, but then it needs proper protection (semaphores or a mutex); a queue, as last week, works too. This time a \textbf{stream buffer}, only to use a different data structure. The function that sends to a stream buffer is \texttt{xStreamBufferSend}, but it is a kernel function and we are in a handler: we must use \texttt{xStreamBufferSendFromISR}. If you use the other one, the program still compiles, but when that call runs you get an error message on screen, because inside FreeRTOS there are many assertions and checks.
+
+The parameters: the stream buffer; a pointer to the data, the character to write, the most important one; how many bytes; and the last one, \texttt{\&woken}, which exists only in the \texttt{FromISR} version. During the break some students were confused by this mechanism, so once more: we start by saying that after the handler nothing is more important than the original task (\texttt{pdFALSE}); then we perform an action that can change the scheduling order, because it writes in a stream buffer; if a task is blocked waiting for data on that buffer, it can now run, and if its priority is higher than the one of the task running before the interrupt, it must run. In that case the function returns with \texttt{woken} changed to \textbf{true}: after the call, if \texttt{woken} is true, we know that our action changed the scheduling order.
+
+\paragraph{4. Yield.} Functionally, the handler is complete: it takes all the bytes from the UART buffer and copies them to the stream buffer. The last requirement is to give control to the scheduler. In FreeRTOS the function that gives control to the scheduler is \texttt{portYIELD}: \emph{yield} is the typical name of the function that calls the scheduler (the scratch OS had one too), and \emph{port} means that it is implemented in the \textbf{port} of FreeRTOS, because it depends on the CPU: every CPU has a different implementation. (A question to the class: can we call \texttt{portYIELD} here?) No: it is a kernel function, and in a handler only the \texttt{FromISR} version may be called, \texttt{portYIELD\_FROM\_ISR}. It receives \texttt{woken}, and ``this function is very smart'': if \texttt{woken} is false, it knows that you can go back to the original task; if it is true, the scheduler checks which task has the highest priority, and the CPU goes directly to it.
+
+This is how a deferred handler is written: start with the assumption that at the end you return to the original task; do your actions, as few as possible; have at least \textbf{one instruction that links the handler with an external task} (here, the send to a data structure where hopefully a task is waiting); finally, yield: ``please, scheduler, choose what to do next''.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-uartrx-flow.png}
+    \caption{The path of a byte in \texttt{uartrx}: from the UART to the handler through IRQ 0, then through the stream buffer to the task, which prints each complete line.}
+\end{figure}
+
+\subsection{Try it: bytes from the UART, the task}
+\texttt{main} (given) creates the stream buffer, a global object: you give its size and the trigger level. It creates one task only, which runs \texttt{vLineTask}. This task is the other half of the deferred interrupt: it is the one that really performs the action of the handler.
+
+\textbf{Requirement}: a task sets up the interrupt, sleeps until a byte arrives, and passes it to \texttt{line\_add}, which is given and prints each complete line. \texttt{vLineTask} in \texttt{apps/uartrx.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+nvic_set_priority( UART0RX_IRQn, IRQ_PRIO_LEGAL );    /* the handler calls the kernel */
+nvic_enable( UART0RX_IRQn );
+
+console_print( "ready\n" );
+uart_rx_enable();                                      /* now let the bytes in */
+
+for( ;; )
+{
+    char c;
+
+    xStreamBufferReceive( xBytes, &c, 1, portMAX_DELAY );   /* sleep until a byte */
+    line_add( c );
+}
+\end{lstlisting}
+\begin{itemize}
+    \item \textbf{Initialize the interrupt controller} (here, or directly in \texttt{main}): set the priority \textbf{first}, because the handler calls the kernel, then enable the interrupt. This is low-level code, the same as in the scratch OS, and it is different on every board you buy.
+    \item Enabling the interrupt in the interrupt controller and enabling the receiver of the UART are \textbf{two different things}. The task says \texttt{ready}, and only then lets the bytes in; QEMU holds the bytes that arrive before the receiver is on, so nothing is lost.
+    \item \textbf{The loop is infinite}, because the interrupt can arrive many times: every iteration serves one byte.
+    \item The loop needs an instruction that \textbf{blocks} the task, and which one depends on the handler: the handler uses a stream buffer, so the task blocks on the same stream buffer, with \texttt{xStreamBufferReceive}. As in all the FreeRTOS API, the last parameter is a timeout, and \texttt{portMAX\_DELAY} means ``wait forever, until there is something''.
+    \item \texttt{line\_add} (not important for the mechanism) does not print each character at once: it copies it to a buffer, and when the character is \texttt{\textbackslash n} it prints the whole line and empties the buffer.
+\end{itemize}
+Now the synchronization is set: the task is blocked, and the system can react to interrupts. Every key press raises an interrupt; the handler writes the byte in the stream buffer; the task waiting there wakes up, and the scheduler runs it according to its priority (here it is the only task, so it runs).
+\begin{lstlisting}[language=bash]
+    printf 'hello\nworld\n' | make APP=uartrx run
+\end{lstlisting}
+\begin{verbatim}
+uartrx: the handler wakes a task for each line
+ready
+line: hello (tick 1)
+line: world (tick 1)
+\end{verbatim}
+The pipe sends the string to the running program as if you typed \texttt{hello}, return, \texttt{world}, return. The task prints each line, and it has \textbf{never polled} the UART: between two bytes it sleeps. Both lines show tick 1 because the pipe works at the speed of your computer: all the bytes are in the UART buffer almost at once, and probably a single interrupt serves them all. Without the pipe you can type yourself, and each line you end with Enter comes back; the tick then depends on how fast you type.
+
+\subsection{Polling against sleeping}
+In the scratch OS the reading of the UART was based on \textbf{polling}: \texttt{uart\_getc\_polled} asked the UART.
+\begin{center}
+\begin{minipage}[t]{0.47\textwidth}
+\textbf{Week 3: the program asks the UART}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+/* returns -1 if there is no byte */
+int c = uart_getc_polled();
+\end{lstlisting}
+With no byte, the caller gets $-1$ and must try again. It uses the CPU just to look, or it looks rarely and answers late.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\textwidth}
+\textbf{Today: the UART wakes the task}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+xStreamBufferReceive( xBytes, &c, 1,
+                      portMAX_DELAY );
+\end{lstlisting}
+With no byte, the task sleeps and uses no CPU, so lower priorities can run. It runs right after the handler, so it answers at once.
+\end{minipage}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-polling-vs-sleeping.png}
+    \caption{Polling often takes the whole CPU; polling rarely answers late; sleeping on the stream buffer answers at once and leaves the CPU to B.}
+\end{figure}
+
+\subsection{Try it: a timer wakes a task}
+If the UART example is clear, the timer works in the same way: set the name of the handler in the vector table (already done), write the handler, make the task block somewhere, and have it react. \textbf{Requirement}: TIMER0 raises its interrupt every 50 ms. The handler only wakes a task, and the task does the work: it prints a line every 10 interrupts. \texttt{RELOAD\_50MS} is 1,249,999, from Unit 1. The background task \texttt{vBackground} keeps the CPU busy, and a reporter prints the trace at tick 52; both are given.
+
+\texttt{TIMER0\_Handler} in \texttt{apps/timerisr.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+BaseType_t woken = pdFALSE;
+
+CMSDK_TIMER0->INTSTATUS = 1;                     /* clear the interrupt of TIMER0 */
+vTaskNotifyGiveFromISR( xProcessing, &woken );   /* wake the task */
+portYIELD_FROM_ISR( woken );
+\end{lstlisting}
+The same elements as the other handler: start with the assumption that nothing has to be woken, clear the interrupt status of TIMER0 (hardware dependent). But, differently from the UART, the timer is \textbf{not sending data}: its interrupt only means that the timer expired. So the only thing to do is to notify a task that waits for that event. How? Your choice: a semaphore with the task waiting on it, or a task notification, which is what this program uses. Which mechanism you choose is not important; what is important is that you choose a \texttt{FromISR} version: it accepts \texttt{woken}, so that if the operation wakes a more urgent task, \texttt{woken} becomes true, and at the end you call \texttt{portYIELD\_FROM\_ISR} with it.
+
+\texttt{vProcessing} in \texttt{apps/timerisr.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+int count = 0;
+
+nvic_set_priority( TIMER0_IRQn, IRQ_PRIO_LEGAL );   /* three lines from the board manual */
+nvic_enable( TIMER0_IRQn );
+timer0_start( RELOAD_50MS );
+
+for( ;; )
+{
+    ulTaskNotifyTake( pdTRUE, portMAX_DELAY );       /* pairs with vTaskNotifyGiveFromISR */
+    count++;
+    if( count % 10 == 0 )
+    {
+        console_print( "%d interrupts (tick %lu)\n", count,
+                       ( unsigned long ) xTaskGetTickCount() );
+    }
+}
+\end{lstlisting}
+\begin{itemize}
+    \item The task initializes the interrupt controller for the timer and starts it. ``I'm stressing this thousands of times'': you know that you need these three instructions because, when you buy a board, you get a package and its documentation, and you read there how to enable the timer. They only work on the board we emulate: with another board, ``I have no idea how to use it unless I open the documentation''.
+    \item What you must know is the structure of the \textbf{deferred task}: an infinite loop that waits on a synchronization, and the wait must be \textbf{paired} with the call used in the handler. The handler uses the notify give, so the task uses the notify take: every synchronization mechanism comes with a pair of system calls, one to signal that you can proceed and one to wait for that signal, and you must pair them.
+    \item The handler side uses the \texttt{FromISR} version, because the handler is part of the kernel; the task side uses the \textbf{normal} version, because it is a normal application task. In fact the API has no \texttt{ulTaskNotifyTakeFromISR}: a handler cannot wait.
+    \item Whatever comes after is application code. Here the timer is periodic, so the task counts how many times it fires, and prints every 10.
+\end{itemize}
+
+\subsection{What you see: \texttt{timerisr}}
+The output of \texttt{make APP=timerisr run}, with the trace module of the previous weeks (each line: \texttt{T}, the tick, the task that leaves the CPU, the task that gets it):
+\begin{verbatim}
+timerisr: TIMER0 every 50 ms wakes a task
+10 interrupts (tick 50)
+TRACE BEGIN
+T 0 idle R
+T 0 R Timer
+T 0 Timer P
+T 0 P B
+T 5 B P
+T 5 P B
+T 10 B P
+T 10 P B
+...
+T 50 B P
+T 50 P B
+T 52 B R
+TRACE END 52
+\end{verbatim}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-timerisr-gantt.png}
+    \caption{The trace as a chart. Every 5 ticks the interrupt of TIMER0 (red arrows) wakes P, which runs for a moment and gives the CPU back to B. At tick 0 the reporter, the timer task and P run once and block; at 52 the reporter prints the trace.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{Every 5 ticks, B gives the CPU to P, and P gives it back.} 50 ms is 5 ticks of 10 ms.
+    \item \textbf{This is the switch from the handler.} The trace records tasks, so the handler has no line of its own: you do not see the handler, but you see how the scheduler switches between the tasks. The switch happens at once, because of the yield.
+    \item \textbf{The work is in the task}, at priority 2. If P had long work, a task more urgent than P could still preempt it.
+    \item \textbf{\texttt{Timer} is a new task}, which the application never creates.
+\end{itemize}
+\paragraph{Where does \texttt{Timer} come from?} The application has only the reporter, P, B, and the idle task. This week is about timers, and Unit 3 uses the software timers that FreeRTOS builds: they are handled by a specific task, created \textbf{automatically} when \texttt{configUSE\_TIMERS} is 1 in \texttt{FreeRTOSConfig.h}. It was 0 in the examples of the previous weeks; this week it is 1 in every program, so that the configuration never has to be touched in class. It is a task like any other: it has a priority, 3 here (your choice), and it competes for the CPU. In \texttt{timerisr} no software timer exists, so it runs only at tick 0 and then never again\footnote{In class: FreeRTOS ``realizes that there are no timers''. In practice the timer task blocks on its command queue with no timeout when it has no active timer, like any task waiting on a queue: in \texttt{timerisr} no command ever arrives, so it never wakes up.}. Enabling it costs some memory, and a bit of CPU at the start, but after tick 0 it does not affect the execution.
+
+\subsection{Try it: an illegal priority}
+\textbf{Requirement}: we want to see what happens if a handler that calls the kernel has a priority above the limit, ``a handler with a bad priority''. \texttt{apps/badprio.c} is given: it is the handler of \texttt{timerisr}, with one difference in \texttt{vProcessing}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+nvic_set_priority( TIMER0_IRQn, TIMER_PRIORITY );    /* 0x20, level 1 */
+\end{lstlisting}
+\begin{verbatim}
+make APP=badprio run
+
+badprio: a priority above the limit of the kernel
+ASSERT failed: ../../FreeRTOS/Source/portable/GCC/ARM_CM3/port.c:742
+\end{verbatim}
+The goal is to trigger the mechanism that checks whether a kernel function is used in an interrupt too urgent to support it. The check is in \texttt{vPortValidateInterruptPriority}, in \path{FreeRTOS/Source/portable/GCC/ARM_CM3/port.c}, and the \texttt{...FromISR} functions call it: it compares the priority of the running interrupt with the limit. \texttt{vAssertCalled}, in \texttt{bsp/hooks.c}, prints the file and the line, and stops.
+
+Without this check, the program would seem to work, until the interrupt arrives in the middle of a critical section of the kernel. That is the worst kind of bug: rare, and far from its cause. With \texttt{make APP=badprio DEMO=fixed run}, the priority is \texttt{IRQ\_PRIO\_LEGAL}, and the program runs:
+\begin{verbatim}
+badprio: DEMO=fixed, a legal priority
+10 interrupts (tick 50)
+20 interrupts (tick 100)
+\end{verbatim}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-badprio.png}
+    \caption{The check: the number of the running exception gives its NVIC priority byte, which must not be more urgent than the limit. \texttt{0x20} fails at the first call; \texttt{0xC0} passes.}
+\end{figure}
+
+\subsection{What the kernel does at an interrupt}
+\begin{itemize}
+    \item \textbf{The tick handler}, \texttt{xPortSysTickHandler}, is an interrupt like yours, at level 7. It masks the interrupts up to the limit, adds one to the tick count, wakes the tasks whose delay has ended, and asks for a context switch if needed.
+    \item \textbf{The context switch} always runs in PendSV, at level 7 too: only after every other handler has ended. This is what \texttt{portYIELD\_FROM\_ISR} asks for.
+    \item \textbf{The priority check}, \texttt{vPortValidateInterruptPriority}, reads which interrupt is running, reads its priority from the NVIC, and asserts that it is not above the limit.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u2-pendsv.png}
+    \caption{One interrupt of \texttt{timerisr}, zoomed in. The handler only makes PendSV pending; PendSV, at the lowest level, runs when the handler ends and does the switch to P; when P blocks again, another switch gives the CPU back to B.}
+\end{figure}
+
+\subsection{Reading the kernel (optional): the tick handler}
+This section is for study at home. \texttt{xPortSysTickHandler} in \path{FreeRTOS/Source/portable/GCC/ARM_CM3/port.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+void xPortSysTickHandler( void )
+{
+    portDISABLE_INTERRUPTS();
+    {
+        /* Increment the RTOS tick. */
+        if( xTaskIncrementTick() != pdFALSE )
+        {
+            portNVIC_INT_CTRL_REG = portNVIC_PENDSVSET_BIT;
+        }
+    }
+    portENABLE_INTERRUPTS();
+}
+\end{lstlisting}
+\begin{itemize}
+    \item \texttt{portDISABLE\_INTERRUPTS} writes the limit to BASEPRI: it masks the interrupts that may call the kernel, not all of them.
+    \item \texttt{xTaskIncrementTick}, in \texttt{FreeRTOS/Source/tasks.c}, adds one to the tick count and moves to the ready lists the tasks whose delay has ended. It returns \texttt{pdTRUE} when one of them is more urgent than the running task.
+    \item Then the handler does not switch tasks itself. It sets the ``pending'' bit of PendSV, and the switch happens in \texttt{xPortPendSVHandler}, after the tick handler has ended. \texttt{portYIELD\_FROM\_ISR} sets the same bit.
+\end{itemize}
+
+\subsection{Reading the kernel (optional): the priority check}
+\texttt{vPortValidateInterruptPriority} in \path{FreeRTOS/Source/portable/GCC/ARM_CM3/port.c}, with some lines left out:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+void vPortValidateInterruptPriority( void )
+{
+    uint32_t ulCurrentInterrupt;
+    uint8_t ucCurrentPriority;
+
+    /* Obtain the number of the currently executing interrupt. */
+    __asm volatile ( "mrs %0, ipsr" : "=r" ( ulCurrentInterrupt )::"memory" );
+
+    /* Is the interrupt number a user defined interrupt? */
+    if( ulCurrentInterrupt >= portFIRST_USER_INTERRUPT_NUMBER )
+    {
+        /* Look up the interrupt's priority. */
+        ucCurrentPriority = pcInterruptPriorityRegisters[ ulCurrentInterrupt ];
+        ...
+        configASSERT( ucCurrentPriority >= ucMaxSysCallPriority );
+    }
+    ...
+}
+\end{lstlisting}
+\begin{itemize}
+    \item \texttt{mrs \%0, ipsr} reads the IPSR register: the number of the exception that is running. The device interrupts start at 16, so TIMER0 is 24.
+    \item \texttt{pcInterruptPriorityRegisters} points to the NVIC priority bytes, the ones that \texttt{nvic\_set\_priority} writes.
+    \item \texttt{ucMaxSysCallPriority} is the limit, with only the bits that the chip implements: \texttt{0xA0}. A \textbf{lower number is more urgent}, so the priority must be at least the limit. \texttt{0x20} is less than \texttt{0xA0}, and the assertion fails.
+\end{itemize}
+
+\section{Unit 2: summary}
+\begin{itemize}
+    \item A handler in an RTOS has a \textbf{legal priority}, set before enabling it; it clears its interrupt first; it uses only \texttt{...FromISR}; and it \textbf{yields on exit} with \texttt{portYIELD\_FROM\_ISR( woken )}.
+    \item The deferred task is an infinite loop that blocks on the object the handler uses, with the normal call that pairs with the \texttt{FromISR} one: stream buffer send and receive, notify give and take.
+    \item A \textbf{stream buffer} carries bytes from a handler to a task, and the task sleeps until they arrive: no polling. A \textbf{notification} from a handler wakes a task, which does the work at its own priority.
+    \item \texttt{configASSERT} catches a handler with an illegal priority at its first call to the kernel (\texttt{port.c:742}). The switch itself is always done by PendSV, after the handler.
+\end{itemize}
+
+\section{Unit 3 - Software timers and tickless idle}
+After the hardware timers, the second lecture moves to a higher level: how FreeRTOS somehow \textbf{virtualizes} timers. Then a mistake that you can make with software timers, and that you should avoid. Finally something that we cannot really implement, just a configuration that you can enable in FreeRTOS, but that is really useful when you want to save power in an embedded system.
+\begin{center}
+\small
+\begin{tabular}{P{0.18} P{0.36} P{0.36}}
+    \hline
+    \textbf{Part} & \textbf{Program} & \textbf{What you will see} \\
+    \hline
+    Software timers & \texttt{apps/swtimers.c}, in three steps & an LED blink, a beat, and a timeout that key presses move \\
+    A mistake & \texttt{swtimers} with \texttt{DEMO=blocking} & one callback that sleeps stops all the timers \\
+    Tickless idle & \texttt{apps/tickless.c}, then one configuration line & 200 tick interrupts become 3 \\
+    \hline
+\end{tabular}
+\end{center}
+Work in \texttt{week-10/base/}. Every coding step says the file and the function where the lines go, and ends with a build or a run, so you can check your work before the next step.
+
+\subsection{Why software timers}
+Two things together. First, timers are very, very important for many applications, and there are many situations where you need a lot of them, while your board has very few. When you need to measure different timings and your board has only one or two timers, ``there is no solution''; well, one solution always exists: buy a more expensive board. The number of timers depends on the amount of silicon in your chip, and the more silicon, the more timers, but you pay: very simple boards, the ones you buy for 10 or 15 euros, have two or three timers; very expensive boards, 500 or 1,000 euros, can have up to ten. So the idea of FreeRTOS is to generate \textbf{virtual timers}, which give you more or less the same features as the hardware ones, with some limitations.
+
+\subsection{Software timers}
+A \textbf{software timer} is a kernel object that says ``call this function after this many ticks''. You can have as many as you have memory for, and they all use the tick.
+\begin{itemize}
+    \item \textbf{Auto-reload}: it fires again and again, every period.
+    \item \textbf{One-shot}: it fires once. \texttt{xTimerReset} starts it again from now, which makes it a good \textbf{timeout}.
+    \item \textbf{Resolution}: one tick, because they are connected to the system tick. With a tick of 10 ms you can count multiples of 10 ms: they are for tens of milliseconds and more. For shorter times, use a hardware timer.
+    \item \textbf{The price}: they are software objects, not connected to a hardware interrupt. When one fires there is no interrupt as yesterday, but a software mechanism that runs a function; and there is no task per timer either: they all share one task.
+\end{itemize}
+At a high level the mechanism works exactly like a hardware timer: you program it, as auto-reload or one-shot, with a limited resolution (as hardware timers have, depending on the prescaler). But it is not as precise as a hardware timer: everything is software, so it follows the software rules, and it can be \textbf{delayed} by other work with a higher priority, an interrupt for example.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-hw-vs-sw.png}
+    \caption{The same idea in two forms. In hardware, a counter in silicon raises an interrupt and the handler runs; in FreeRTOS, the tick moves the time, a task notices the expiry and runs a callback.}
+\end{figure}
+
+\subsection{The timer service task}
+Everything is organized by adding \textbf{one extra task} to your project. When \texttt{configUSE\_TIMERS} is 1, the kernel creates the \textbf{timer service task} when the scheduler starts: its name is \texttt{configTIMER\_SERVICE\_TASK\_NAME}, \texttt{"Timer"} in our configuration (the task seen in yesterday's trace), and its priority is \texttt{configTIMER\_TASK\_PRIORITY}, 3 here. Its role is to keep track of every virtual timer we create, and every time one expires, to execute its \textbf{callback} function.
+
+To compare with a hardware timer: in hardware a physical element of the silicon counts, at 0 there is an interrupt, and the interrupt runs a handler. In FreeRTOS there is no silicon but a task, which tracks the time of all the timers; when it sees one of them expire, instead of executing a handler, it simply runs the callback associated with that timer. The counting is driven by the tick: the tick moves the time, and the timer task takes the actions when a timer expires\footnote{In class: ``by enabling the timers, during the system tick the kernel will update every software timer''. The tick does not visit the timers: it only increments the tick count. Each active timer stores the tick at which it expires, the timer task keeps them in a list ordered by that time, and it sleeps until the first expiry (see ``Reading the kernel'' below). So the work at each tick does not grow with the number of timers.}.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-timer-service.png}
+    \caption{The software timer framework. Your tasks only put commands in a queue; the timer service task carries them out, keeps the active timers ordered by expiry, and runs the callbacks one after the other.}
+\end{figure}
+\paragraph{The command queue.} The other important element of the framework is a \textbf{command queue}: a normal FreeRTOS queue, like the ones of week 8, with one end connected to the timer task and the other available to the application tasks. FreeRTOS gives several functions to control timers, and when you call one of them, the command (start, reset, stop a timer) is \textbf{not executed immediately}: it is written in the command queue. The timer task is a normal task with a priority: when it is scheduled, it takes the commands from the queue and executes them one by one. This is how a single framework serves many different tasks: if ten tasks start timers, every call writes a command in the queue\footnote{In class this was said of \texttt{xTimerCreate} too. Creating a timer sends no command: \texttt{xTimerCreate} only allocates and fills the timer structure (as the professor said a few minutes later: ``creating a timer is just allocating the object in memory''). Starting, resetting, stopping, changing the period and deleting a timer send commands.}, and the timer task serves them all.
+\begin{itemize}
+    \item \textbf{Calling \texttt{xTimerStart} or \texttt{xTimerReset} only sends a command} to the queue. The timer task carries it out.
+    \item \textbf{The callbacks run in this task}, one after the other. So a callback is not an interrupt: it can use the normal API.
+    \item \textbf{The rules for a callback}: keep it short, and never block, because the other timers wait for it.
+\end{itemize}
+\paragraph{Its priority matters.} In theory everything works perfectly, but the timer task is limited by its priority. If it has a very high priority, maybe the highest, you can be sure that every time there is something to do, it is activated and works. At a middle priority you may get delays: you give a command like ``start counting on this timer'', and it is not executed immediately. And even at the highest priority, writing a command in the queue means waking up a sleeping task, and the scheduler must do a context switch to it: ``it's not hardware, it's software, and it will take time''. We are more or less comfortable with this because the resolution of a software timer is the tick, which is usually large enough to absorb a context switch. But pay attention: with many timers, you may get delays.
+
+\subsection{Configuring the timers}
+To use timers, first edit \texttt{FreeRTOSConfig.h}. The options that control the timer infrastructure:
+\begin{itemize}
+    \item \texttt{configTIMER\_SERVICE\_TASK\_NAME}: the name of the timer task that FreeRTOS creates; the default is \texttt{"Timer"}, and you are free to change it.
+    \item \texttt{configUSE\_TIMERS}: enables the framework. Enabling timers means creating one more task in your system: if you do not need timers, it makes no sense to waste memory and resources on it, so with 0 the timers are removed from the operating system, and with 1 the infrastructure is created. By default timers are disabled: this is the only option that you really must change.
+    \item \texttt{configTIMER\_TASK\_PRIORITY}: really depends on your application, and on the functions connected to the timers. If the timers must be very precise and are very important, like interrupts, give it the highest priority; if something is more important than the work done by the timers, adjust it.
+    \item \texttt{configTIMER\_QUEUE\_LENGTH}: the length of the command queue. You can always say ``a very large queue'', but it consumes memory, and a small board may have a few kilobytes\footnote{In class each entry was described as ``a string with other information''. A command is a small structure: what to do, a tick value, and a pointer to the timer (see \texttt{xTimerGenericCommand} below), a few words of memory. The queue takes its length times that size.}.
+    \item \texttt{configTIMER\_TASK\_STACK\_DEPTH}: the timer task, like every task, needs a stack; here it is twice the minimal stack size. Remember that the callbacks are executed by this task: if a callback allocates memory, it is allocated on this stack. A callback that defines a local array of 2,000 characters puts 2 KB on it, and the stack must be large enough.
+\end{itemize}
+The numbers and names in our file are more or less the default configuration; for a real product, it is good to adjust all of them. Then, in the application, \texttt{\#include "timers.h"}, where the prototypes of the timer functions are: otherwise you cannot use them.
+
+\subsection{The software timer functions}
+A timer is created once, then started. The kernel gives back a \textbf{handle} (\texttt{TimerHandle\_t}), the identifier that FreeRTOS uses for that timer: whenever you want to act on it, you pass the handle you got from \texttt{xTimerCreate}.
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+handle = xTimerCreate( name, period_in_ticks, auto_reload, id, callback );
+\end{lstlisting}
+\begin{center}
+\small
+\begin{tabular}{P{0.23} P{0.67}}
+    \hline
+    \textbf{Argument} & \textbf{Meaning} \\
+    \hline
+    \texttt{name} & a text, only for debugging, a common FreeRTOS policy for most objects \\
+    \texttt{period\_in\_ticks} & after how many ticks it fires: always a multiple of the tick (a tick is 10 ms, so 100 ticks are 1 s) \\
+    \texttt{auto\_reload} & \texttt{pdTRUE}: it fires again and again. \texttt{pdFALSE}: one-shot \\
+    \texttt{id} & a value you can attach to the timer, which the callback can use; we pass \texttt{NULL} \\
+    \texttt{callback} & the function to run, \texttt{static void name( TimerHandle\_t xTimer )}: like a handler, but a normal C function, passed by pointer \\
+    \hline
+\end{tabular}
+\end{center}
+\textbf{Creating a timer is not starting it}: creation only allocates the object in memory, a data structure with the information passed as arguments. \texttt{xTimerStart( handle, wait )} starts it, \texttt{xTimerStop( handle, wait )} stops it, and \texttt{xTimerReset( handle, wait )} starts it again from now. All of them write a command in the queue, and the queue has a limited size, set in the configuration: it can be full. As always in FreeRTOS, when a call can block you get a parameter for the longest time you accept to wait: \texttt{wait} is how many ticks to wait if the command queue is full. If that time passes, the call returns an error value, and you can take an action. Remember: \textbf{you return from \texttt{xTimerStart} or \texttt{xTimerReset} when the command is in the queue, not when the timer starts.}
+
+\paragraph{When does it fire?} The period is counted from the moment the counting starts: take the time when it starts, and add the number of ticks you programmed\footnote{More precisely, the command carries the tick at which \texttt{xTimerStart} or \texttt{xTimerReset} was \textbf{called} (the ``time of the call'' in the message), and the timer task computes the expiry from that tick, even if it reads the command later. So a busy system delays the callback, not the deadline: if the timer task gets the command after the deadline has already passed, it runs the callback at once.}. But there can be some slack, because this is software: if you make your system super busy, you start seeing that software timers are not very precise; with a lot of idle time, they are more or less precise.
+
+\subsection{A timeout is a one-shot timer that you reset}
+A timeout says: ``if nothing happens for 3 seconds, do something''. We use a one-shot timer of 300 ticks, and every key press resets it.
+\begin{verbatim}
+tick:           0      100     200     300     400     500     600
+no keys:        start ------------------ FIRES
+
+with keys:      start    key     key     key
+                       reset   reset   reset ------------------ FIRES
+                       -> 400  -> 500  -> 600
+\end{verbatim}
+\begin{itemize}
+    \item Each reset forgets the old deadline: the new one is now $+$ 300 ticks. Even if a timer is counting, starting it again restarts it from zero.
+    \item The timer fires only when 300 ticks pass with no reset.
+\end{itemize}
+
+\subsection{The program \texttt{swtimers}}
+``The requirements are a bit strange'': what this application really does is not important. It uses the different kinds of timers to cover all the use cases: periodic timers, a one-shot timer, the creation and the start of timers, and a timer that is reset before it fires. One periodic timer emulates an LED that blinks; another prints a beat; the third measures a time window on the keyboard: if nobody types for a given time, an action is taken.
+
+Given in \texttt{apps/swtimers.c}: the periods (\texttt{BLINK\_TICKS} 100, \texttt{BEAT\_TICKS} 40, \texttt{TIMEOUT\_TICKS} 300, \texttt{KEY\_TICKS} 100, \texttt{KEY\_PRESSES} 3), the three handles \texttt{xBlink}, \texttt{xBeat}, \texttt{xTimeout}, the creation of the tasks, and a reporter task that prints the trace at tick 610. There are two tasks: the reporter, and the real one, the keyboard. We write the rest in three steps, and each step can be checked:
+\begin{center}
+\small
+\begin{tabular}{c P{0.33} P{0.29} P{0.18}}
+    \hline
+    \textbf{Step} & \textbf{We write} & \textbf{Where} & \textbf{Check} \\
+    \hline
+    1 & the three callbacks: what to do when a timer fires & \texttt{vBlinkCallback}, \texttt{vBeatCallback}, \texttt{vTimeoutCallback} & it builds \\
+    2 & create and start the three timers & \texttt{main} & the timeout fires at 300 \\
+    3 & a task that plays the keyboard and resets the timeout & \texttt{vKeyboard} & the timeout fires at 600 \\
+    \hline
+\end{tabular}
+\end{center}
+Why a task, and not your real keyboard? With \texttt{-icount} and \texttt{sleep=off} (week 9), idle time jumps: when every task sleeps, the emulated clock goes straight to the next event. So 3 seconds of emulated time pass in a moment of wall time, and you could not type in time. The task also gives the same output on every run.
+
+\subsection{Try it: step 1, the three callbacks}
+\textbf{Requirement}: an LED blinks every second, a beat prints every 400 ms, and a timeout prints when no key has arrived for 3 seconds. Each timer has a function that says what happens when it fires. All in \texttt{apps/swtimers.c}.
+
+In \texttt{vBlinkCallback}, before the \texttt{\#ifdef}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+FPGAIO_LED ^= 1;                     /* change LED 0, leave the others */
+console_print( "blink: LED %lu, in task %s (tick %lu)\n", ( unsigned long ) FPGAIO_LED,
+               pcTaskGetName( NULL ), ( unsigned long ) xTaskGetTickCount() );
+\end{lstlisting}
+In \texttt{vBeatCallback}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+console_print( "beat (tick %lu)\n", ( unsigned long ) xTaskGetTickCount() );
+\end{lstlisting}
+In \texttt{vTimeoutCallback}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+console_print( "timeout: no key for 3 seconds (tick %lu)\n", ( unsigned long ) xTaskGetTickCount() );
+\end{lstlisting}
+\begin{itemize}
+    \item \textbf{The prototype is fixed}: a callback is a normal function, but it must return \texttt{void} and take one argument, a timer handle. (Why does a callback get the handle?) Because a \textbf{single callback} can be used by many timers: from the handle it can tell which timer fired (for example by its name, with \texttt{pcTimerGetName( xTimer )}, or by its ID) and act differently, with an \texttt{if}. It is just a way to be more flexible. Here every timer has its own callback, so the parameter is not used, and the file has a line such as \texttt{( void ) xTimer;} so that the compiler does not issue a warning about an unused parameter.
+    \item \texttt{FPGAIO\_LED}, in \texttt{bsp/board.h}, is the LED register of the board: one bit per LED. \texttt{\^{}= 1} flips LED 0 with an XOR and leaves the others as they are.
+    \item The blink prints the LED, the \textbf{name of the task} that runs this code, \texttt{pcTaskGetName( NULL )}, and the tick count, to see whether the timing is right.
+\end{itemize}
+Check with \texttt{make APP=swtimers}: it builds. Nothing would print yet, because no timer exists.
+
+\subsection{Try it: step 2, create and start the timers}
+\textbf{Requirement}: the blink fires every second, the beat every 400 ms, the timeout once after 3 s. In \texttt{main}, before the two \texttt{xTaskCreate} calls:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+xBlink   = xTimerCreate( "Blink",   BLINK_TICKS,   pdTRUE,  NULL, vBlinkCallback );
+xBeat    = xTimerCreate( "Beat",    BEAT_TICKS,    pdTRUE,  NULL, vBeatCallback );
+xTimeout = xTimerCreate( "Timeout", TIMEOUT_TICKS, pdFALSE, NULL, vTimeoutCallback );
+
+xTimerStart( xBlink, 0 );            /* 0: do not wait, the scheduler is not running yet */
+xTimerStart( xBeat, 0 );
+xTimerStart( xTimeout, 0 );
+\end{lstlisting}
+\begin{itemize}
+    \item \texttt{pdTRUE} is auto-reload, \texttt{pdFALSE} is one-shot. \texttt{NULL} is an ID that we do not use. The periods are 100, 40 and 300 ticks: two periodic timers emulate periodic work, and the one-shot timer measures the time window of the keyboard.
+    \item Creating a timer is not starting it, so \texttt{main} starts all three, passing each handle to \texttt{xTimerStart}.
+    \item The wait is 0: if there is no room in the queue, the call does not wait, it fails immediately. Before the scheduler starts, \texttt{xTimerStart} only puts a command in the queue, so it must not wait anyway.
+\end{itemize}
+If you run the program now, before writing the keyboard task, nothing resets the timeout:
+\begin{verbatim}
+make APP=swtimers run
+
+beat (tick 40)
+beat (tick 80)
+blink: LED 1, in task Timer (tick 100)
+...
+beat (tick 280)
+timeout: no key for 3 seconds (tick 300)
+blink: LED 1, in task Timer (tick 300)
+\end{verbatim}
+The beat comes every 40 ticks, the blink every 100, and the timeout fires once, at 300: no key has reset it yet. A trace follows; quit with \texttt{Ctrl-C}.
+
+\subsection{Try it: step 3, the keyboard task}
+\textbf{Requirement}: three key presses, one per second, and each one starts the timeout again. In \texttt{vKeyboard}, before \texttt{vTaskSuspend( NULL )}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+for( int press = 0; press < KEY_PRESSES; press++ )
+{
+    vTaskDelay( KEY_TICKS );                      /* wait 1 second */
+    console_print( "key (tick %lu)\n", ( unsigned long ) xTaskGetTickCount() );
+    xTimerReset( xTimeout, portMAX_DELAY );       /* new deadline: now + 300 ticks */
+}
+\end{lstlisting}
+The task emulates key presses: at each iteration it waits, prints, and starts the timeout again, because we want to measure the time since the last key. From then on, two things can happen: if the next iteration comes before the timeout expires, there was another press, and the timeout restarts again; if the delay between two presses is longer than the timeout, the timer fires. In a real program, instead of this loop, the task that reads the keyboard would reset the timer at every key, so that if the next key comes too late, the timer fires. The point of this example: a one-shot timer that is restarted several times before it fires\footnote{In class the numbers first came out as a timeout of 50 ms (5 ticks) and a key every 10 ms (1 tick); the code uses \texttt{TIMEOUT\_TICKS} 300 and \texttt{KEY\_TICKS} 100, as the professor then read in the file. The idea is the same: each key comes before the timeout, so the timeout keeps moving.}. \texttt{portMAX\_DELAY}: if the command queue is full, wait until there is room.
+\begin{verbatim}
+make APP=swtimers run
+
+...
+key (tick 100)
+...
+key (tick 200)
+...
+key (tick 300)
+...
+timeout: no key for 3 seconds (tick 600)
+\end{verbatim}
+The timeout moved from 300 to 600: 300 ticks after the last key.
+
+\subsection{Reading the output}
+The output of \texttt{make APP=swtimers run}, with some lines left out:
+\begin{verbatim}
+swtimers: two auto-reload timers and a timeout
+beat (tick 40)
+beat (tick 80)
+blink: LED 1, in task Timer (tick 100)
+key (tick 100)
+...
+blink: LED 1, in task Timer (tick 300)
+key (tick 300)
+beat (tick 320)
+...
+beat (tick 560)
+timeout: no key for 3 seconds (tick 600)
+blink: LED 0, in task Timer (tick 600)
+beat (tick 600)
+\end{verbatim}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-swtimers.png}
+    \caption{The events of \texttt{swtimers}. Top, step 2: with no keys the timeout fires at 300. Bottom, step 3: the keys at 100, 200 and 300 move the deadline to 400, 500 and 600, and the timeout fires once, at 600.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{The periodic activation} of the timers: a beat every 40 ticks, a blink every 100.
+    \item \textbf{\texttt{in task Timer}}: the callback runs in the timer service task, not in an interrupt. Even if another task was running, when the callback is executed the scheduler has switched to the timer task, and the timer task is executing the callback. So a callback may call the normal API, and \texttt{console\_print}.
+    \item \textbf{The LED changes}: the read-back of the register alternates between 1 and 0.
+    \item \textbf{The timeout}: without keys it would fire at 300. The three keys move it, and it fires at 600: 300 ticks, or 3 seconds, after the last key. With these numbers the presses come often enough that the timeout never fires before the last one.
+\end{itemize}
+\paragraph{An experiment in class.} The professor changed \texttt{KEY\_TICKS} to 500, longer than the timeout: now the one-shot timer fires, at 300, and only one timeout message appears. (A question to the class: why only one?) Even if the timer is one-shot, as long as you start counting and reset it before the end, you can go on for ever: the only thing that stops a one-shot timer is \textbf{firing}\footnote{In class the conclusion was that, after the timer has fired once, the later resets ``are not actually working''. They are: \texttt{xTimerReset} on a one-shot timer that has already fired starts it again, exactly like \texttt{xTimerStart}. With \texttt{KEY\_TICKS} 500, the key at 500 restarts it and it fires again at 800, then the keys at 1,000 and 1,500 give timeouts at 1,300 and 1,800: after the part of the output read in class (the trace is printed at tick 610). Let it run longer to see them.}. Then the value was set back to 300 (``I will not commit, I just don't want to mess with the original code'').
+
+\subsection{Try it: a callback that blocks}
+\textbf{Requirement}: we want to see what breaks the rule. The callback is executed by the timer task, and the timer task handles \textbf{all} the timers: if you block the timer task, you delay all the timers. With \texttt{DEMO=blocking}, the blink callback ends with \texttt{vTaskDelay( BLINK\_TICKS )}; the line is already in the file, under \texttt{\#ifdef DEMO\_BLOCKING}. \texttt{vTaskDelay} means: take the timer task and put it to sleep for a number of ticks, that is, take the entire timer framework and put it to sleep. ``This is really bad.''
+\begin{verbatim}
+make APP=swtimers DEMO=blocking run
+
+beat (tick 40)
+beat (tick 80)
+blink: LED 1, in task Timer (tick 100)
+key (tick 100)
+beat (tick 200)
+beat (tick 200)
+beat (tick 200)
+blink: LED 0, in task Timer (tick 200)
+key (tick 200)
+\end{verbatim}
+\begin{itemize}
+    \item \textbf{No beat between 100 and 200.} The blink callback sleeps, and it sleeps in the timer task, so no other callback can run.
+    \item \textbf{Then three beats at tick 200.} The beats of 120, 160 and 200 were due: the kernel runs them late, one after the other.
+    \item \textbf{\texttt{key} is on time}: it is a normal task, and it does not depend on the timer task.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-blocking.png}
+    \caption{With \texttt{DEMO=blocking} the timer task sleeps from 100 to 200 inside the blink callback. The beats due at 120, 160 and 200 (hollow) all run at 200; the keyboard task is not affected.}
+\end{figure}
+A callback can be long, as long as it is computing. But if it uses any \textbf{blocking} system call, when it blocks it blocks all the timers: never do that. It is the same reasoning as yesterday's: a kernel function in a handler is unsafe, and one reason is that it can block, and blocking a handler blocks the whole system; blocking a callback blocks the timer task, that is, every timer. If a timer needs long work, its callback gives a token to a task, as a handler does. And at the exam: ``if you get a program to develop, and it comes to your mind a solution that requires to wait in a timer callback function, probably you are not taking the right path.'' It is not forbidden: no error message, no warning, no assertion. You only find out ``when you deploy your system, or when your professor checks your exam''.
+
+\subsection{Reading the kernel (optional): the timer service task}
+This section is for study at home. The loop of \texttt{prvTimerTask}, in \path{FreeRTOS/Source/timers.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+for( ; ; )
+{
+    /* Query the timers list to see if it contains any timers, and if so,
+     * obtain the time at which the next timer will expire. */
+    xNextExpireTime = prvGetNextExpireTime( &xListWasEmpty );
+
+    /* If a timer has expired, process it.  Otherwise, block this task
+     * until either a timer does expire, or a command is received. */
+    prvProcessTimerOrBlockTask( xNextExpireTime, xListWasEmpty );
+
+    /* Empty the command queue. */
+    prvProcessReceivedCommands();
+}
+\end{lstlisting}
+\begin{itemize}
+    \item The active timers are kept in a list, ordered by the time at which they expire. So the task only needs the first one.
+    \item The task blocks on its command queue with a timeout that ends when the first timer expires. It wakes for whichever comes first: a command, or a timer.
+    \item When a timer expires, the task calls its callback. This is why a callback that blocks blocks the whole loop.
+\end{itemize}
+\texttt{xTimerStart} and \texttt{xTimerReset} are macros that call \texttt{xTimerGenericCommand} in \texttt{FreeRTOS/Source/timers.c}. With some lines left out:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+xMessage.xMessageID = xCommandID;
+xMessage.u.xTimerParameters.xMessageValue = xOptionalValue;
+xMessage.u.xTimerParameters.pxTimer = xTimer;
+
+if( xCommandID < tmrFIRST_FROM_ISR_COMMAND )
+{
+    if( xTaskGetSchedulerState() == taskSCHEDULER_RUNNING )
+    {
+        xReturn = xQueueSendToBack( xTimerQueue, &xMessage, xTicksToWait );
+    }
+    else
+    {
+        xReturn = xQueueSendToBack( xTimerQueue, &xMessage, tmrNO_DELAY );
+    }
+}
+\end{lstlisting}
+A command is a small message: what to do, a value (the time of the call), and which timer. It goes to the queue of the timer task, a normal queue of week 8. Before the scheduler runs, it never waits.
+
+\subsection{Low-power modes}
+The last topic. Think about how FreeRTOS, and the scratch OS too, are designed: if the system has tasks to do, the CPU runs them, and that is fine. When there is nothing to do, we run an \textbf{idle task} that does nothing, but, most importantly, we keep the \textbf{tick active}: every 10 ms an interrupt, a context switch, a lot of work. If the system is idle, we are wasting CPU cycles to do nothing. So good operating systems create mechanisms to \textbf{shut down part of the system} when they know that there is nothing to do. The mechanisms depend on the operating system and on the hardware. When there is nothing to do, a chip can stop parts of itself; deeper modes save more energy, and take longer to wake. The three names are the professor's choice, not standard names: the names and the numbers change a lot from chip to chip.
+\begin{center}
+\small
+\begin{tabular}{P{0.13} P{0.24} P{0.29} P{0.22}}
+    \hline
+    \textbf{Mode} & \textbf{What stops} & \textbf{Wakes up on} & \textbf{Wake-up time} \\
+    \hline
+    Sleep & the CPU clock & any interrupt & a few cycles \\
+    Deep sleep & also most other clocks & few sources: a low-power timer, a pin & microseconds to milliseconds \\
+    Standby & also most of the memory & a pin, a real-time clock & like a reset \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{itemize}
+    \item \textbf{Sleep}: you stop the CPU clock, so the CPU is really not running. It needs a CPU and a board that support it, which most modern processors do, and you wake the CPU with an interrupt. It needs few software changes: every time you enter the idle task you can shut down the CPU, because the tick is still active, and the tick is an interrupt generated by a timer outside the CPU: after a few milliseconds the tick interrupt wakes it up. A good way to save power, but only for a few cycles: with our tick, there is a wake-up every 10 ms.
+    \item \textbf{Deep sleep}: you shut down not only the CPU clock, but also the clocks of most of the things around the CPU, because the devices around it consume power too. It needs more hardware support, since you still need a way to wake up: usually a very low-power timer. If the board supports it, you can use it for slightly longer sleep periods.
+    \item \textbf{Standby}: you put to sleep not only the CPU and the active circuits, but also the \textbf{memory}. (A question to the class: why is this critical? ``If you are a computer engineer and you don't know why it's critical, you need to destroy your bachelor degree.'') A DRAM loses its content if it is not refreshed periodically: a memory that is switched off forgets everything, so waking up is like a reset. Think of your laptop: when you close it, everything is still in memory, because the memory stays powered by the battery; when the battery is at 1\%, the laptop must save everything to disk, because the memory is about to be lost. This is the most complex mechanism to implement.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-power-modes.png}
+    \caption{What each mode switches off. From left to right more parts are off: more energy is saved, and waking up takes longer; in standby the memory content is lost.}
+\end{figure}
+On the Cortex-M3, the instruction \texttt{wfi} (``wait for interrupt'') puts the CPU to sleep until the next interrupt. A sleep saves energy only if it is long, compared with the cost of going in and out.
+
+\subsection{Why a periodic tick wastes energy}
+FreeRTOS has an internal mechanism that uses \texttt{wfi} to save energy by putting the CPU to sleep. The problem it solves: the tick wakes the CPU 100 times a second, even when every task sleeps for seconds. Each time, it runs the handler only to find that there is nothing to do, and the CPU can never stay asleep for long.
+
+\textbf{Tickless idle}: when every task sleeps, the kernel computes when the next one must run, programs the timer for that moment, and sleeps. When it wakes, it adds the ticks that it skipped to the tick count. Instead of a continuous stream of tick interrupts, you get one interrupt every 60, 70 ticks. Combined with \texttt{wfi}, the CPU goes down for much longer. Remember that the idle task, without this, keeps the CPU running an infinite loop: it fetches instructions from memory, decodes them, executes them. With \texttt{wfi} it is like taking the power out of the CPU: not completely, but it saves a lot of power. If the system is idle, the gain is large; if the tasks use 100\% of the CPU, you gain nothing.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-idle-ways.png}
+    \caption{Two seconds with nothing to do. The idle loop keeps the CPU awake; \texttt{wfi} with a periodic tick sleeps, but wakes 200 times; tickless idle wakes 3 times.}
+\end{figure}
+
+\subsection{How tickless idle works}
+Your task only calls \texttt{vTaskDelay( 200 )}. It contains no code for sleeping: the same source is used in both builds. When the task blocks, no task is ready, and with tickless idle the kernel does this:
+\begin{enumerate}
+    \item The idle task runs, and computes how long nothing will happen: here, 200 ticks.
+    \item If it is at least 2 ticks, the port (\texttt{vPortSuppressTicksAndSleep} in \path{FreeRTOS/Source/portable/GCC/ARM_CM3/port.c}) stops the 10 ms tick, and loads SysTick to interrupt once, much later.
+    \item SysTick has 24 bits and a tick is 250,000 counts, so the longest wait is $2^{24} / 250{,}000 = 67$ ticks (the 671 ms of Unit 1).
+    \item The CPU sleeps with the instruction \texttt{wfi}.
+    \item It wakes on that SysTick interrupt, or earlier on any other interrupt.
+    \item The port computes how many ticks have passed, adds them to the tick count (\texttt{vTaskStepTick}), and puts SysTick back to 10 ms.
+\end{enumerate}
+If the task still has to wait, the idle task starts again from step 1. Everything is hidden in the FreeRTOS code; the complexity is that the idle task must understand that nothing will happen for the next 67 ticks, program a timer to get an interrupt at that point, and put the CPU to sleep. When the interrupt arrives, the first thing FreeRTOS does is to account for the sleep, so that the tick count keeps growing correctly\footnote{In class: ``we have been sleeping for 67 ticks, so let's add 67 to the tick counter''. The 67 ticks are split: the port adds 66 with \texttt{vTaskStepTick}, and the SysTick interrupt that ends the sleep counts the last one, as a normal tick (see the table of ``Why 3'' below).}; then: is there anything to do? If not, and another sleep is possible, it goes to sleep again.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-tickless-flow.png}
+    \caption{The steps of tickless idle, inside the port; the 67-tick cap of step 2 comes from the 24 bits of SysTick.}
+\end{figure}
+
+\subsection{Switching it on, and counting what happens}
+You only change a configuration in \texttt{FreeRTOSConfig.h}: \texttt{configUSE\_TICKLESS\_IDLE}. Set it to 1, and FreeRTOS does everything automatically. The lines are given:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+#ifdef DEMO_TICKLESS                              /* set by: make DEMO=tickless */
+    #define configUSE_TICKLESS_IDLE               1
+#endif
+
+#define configPRE_SLEEP_PROCESSING( x )           vCountSleep()   /* just before wfi */
+\end{lstlisting}
+In \texttt{bsp/hooks.c} there are two counters:
+\begin{center}
+\small
+\begin{tabular}{l l l}
+    \hline
+    \textbf{Counter} & \textbf{Grows by one} & \textbf{Function that does it} \\
+    \hline
+    \texttt{ulTickHookCount} & at each tick interrupt & \texttt{vApplicationTickHook} \\
+    \texttt{ulSleepCount} & at each tickless sleep & \texttt{vCountSleep} \\
+    \hline
+\end{tabular}
+\end{center}
+The tick count of the kernel (\texttt{xTaskGetTickCount}) is a third number: \textbf{the time}. It also includes the ticks added after a sleep, which had no interrupt.
+
+\subsection{Try it: how many interrupts in 2 seconds of sleep?}
+\textbf{Requirement}: three times, a task sleeps 2 seconds and prints how much the tick count, the tick interrupts and the sleeps have grown. In \texttt{apps/tickless.c}, \texttt{vSleeper}, before \texttt{vTaskSuspend( NULL )}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+for( int round = 0; round < ROUNDS; round++ )
+{
+    TickType_t ticks = xTaskGetTickCount();           /* 1. read the three values */
+    unsigned long interrupts = ulTickHookCount;
+    unsigned long sleeps = ulSleepCount;
+
+    vTaskDelay( SLEEP_TICKS );                        /* 2. sleep 200 ticks */
+
+    console_print( "tick count +%lu, tick interrupts +%lu, CPU sleeps +%lu\n",   /* 3. differences */
+                   ( unsigned long ) ( xTaskGetTickCount() - ticks ),
+                   ulTickHookCount - interrupts, ulSleepCount - sleeps );
+}
+\end{lstlisting}
+\texttt{ulTickHookCount} grows by one at each tick interrupt, because the kernel calls \texttt{vApplicationTickHook} from the tick handler. The ticks that tickless idle skips have no interrupt, so they are not counted there, but they are in the tick count. \texttt{make APP=tickless run} prints this line three times; the normal kernel has one interrupt for every tick:
+\begin{verbatim}
+tick count +200, tick interrupts +200, CPU sleeps +0
+\end{verbatim}
+
+\subsection{Try it: switch tickless idle on}
+\textbf{Requirement}: the same program, with tickless idle. We change no code, only the build:
+\begin{verbatim}
+make APP=tickless DEMO=tickless run
+
+tickless: DEMO=tickless, the tick stops when idle
+tick count +200, tick interrupts +3, CPU sleeps +3
+tick count +200, tick interrupts +3, CPU sleeps +3
+tick count +200, tick interrupts +3, CPU sleeps +3
+\end{verbatim}
+\begin{center}
+\small
+\begin{tabular}{l c c}
+    \hline
+     & \textbf{Normal} & \textbf{Tickless} \\
+    \hline
+    Tick count (the time) & $+200$ & $+200$ \\
+    Tick interrupts & $+200$ & $+3$ \\
+    CPU sleeps & $+0$ & $+3$ \\
+    \hline
+\end{tabular}
+\end{center}
+\paragraph{Why 3?} One sleep lasts at most 67 ticks, so 200 ticks need three sleeps. Each sleep ends with one SysTick interrupt, which counts one tick. The port adds the others when the CPU wakes.
+\begin{center}
+\small
+\begin{tabular}{c c c c}
+    \hline
+    \textbf{Sleep} & \textbf{Added by the port, no interrupt} & \textbf{Counted by the interrupt} & \textbf{Ticks} \\
+    \hline
+    1 & 66 & 1 & 67 \\
+    2 & 66 & 1 & 67 \\
+    3 & 65 & 1 & 66 \\
+    \textbf{All} & \textbf{197} & \textbf{3} & \textbf{200} \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-10/w10-u3-tickless.png}
+    \caption{Top: the same 200 ticks of sleep, with 200 tick interrupts and with 3. Bottom: how each sleep adds up, 66 or 65 ticks added by the port and one counted by the interrupt.}
+\end{figure}
+\begin{itemize}
+    \item The tick count is the same, $+200$: the skipped ticks are not lost. On a real board, stopping and restarting SysTick can add a very small drift.
+    \item The CPU was woken 3 times instead of 200.
+    \item QEMU does not model power, so the interrupt count is our evidence. On a real board you would measure the current.
+\end{itemize}
+The professor showed this not because it is important for the exam, but because if one day you are an embedded systems programmer, it is a very, very important feature, especially if you design something that runs on battery.
+
+\section{Unit 3: summary}
+\begin{itemize}
+    \item Software timers are \textbf{virtual}: as many as the memory allows, with a resolution of one tick, and not as precise as hardware, because they are software. They all run in one task, the \textbf{timer service task} (\texttt{"Timer"}, priority 3 here), created when \texttt{configUSE\_TIMERS} is 1.
+    \item \texttt{xTimerCreate} only creates; \texttt{xTimerStart} and \texttt{xTimerReset} send a command to the timer task and return when it is in the queue. A one-shot timer that you reset is a \textbf{timeout}: each reset moves the deadline to now $+$ the period.
+    \item A callback runs in the timer task, so it may use the normal API, but it must be short and \textbf{never block}: one blocking callback stops every timer (\texttt{DEMO=blocking}: three late beats at tick 200).
+    \item Low-power modes stop more parts the deeper they are; \texttt{wfi} puts the CPU to sleep. \textbf{Tickless idle} stops the tick while every task sleeps: at most 67 ticks per sleep, 3 interrupts instead of 200 in 2 s, and the tick count still moves by 200.
+\end{itemize}
+
+\section{Week 10: where to find the code}
+{\sloppy \path{freertos-labs/week-10/} holds \path{base/} and \path{solution/}; the kernel is in \path{freertos-labs/FreeRTOS/Source/}. In the solution (paths relative to \path{freertos-labs/week-10/solution/}):\par}
+\begin{itemize}\sloppy
+    \item \texttt{Makefile} and \texttt{FreeRTOSConfig.h}: the build, \texttt{ICOUNT}, the \texttt{DEMO} words and the kernel settings;
+    \item \texttt{bsp/board.h} and \texttt{bsp/board.c}: registers, interrupt numbers, priorities, and the NVIC and timer helpers;
+    \item \texttt{bsp/startup.c}: the vector table, now with \texttt{UART0RX\_Handler} and \texttt{TIMER0\_Handler};
+    \item \texttt{bsp/uart.c} and \texttt{bsp/uart.h}: the UART, now with \texttt{uart\_rx\_enable};
+    \item \texttt{bsp/hooks.c}: \texttt{vAssertCalled}, the tick hook and the sleep counter;
+    \item \texttt{bsp/trace.c}, \texttt{bsp/console.c}, \texttt{bsp/syscalls.c}, \texttt{bsp/mps2\_m3.ld} and \texttt{apps/common/work.c}: as last week;
+    \item \texttt{apps/uartrx.c}, \texttt{apps/timerisr.c}, \texttt{apps/badprio.c}, \texttt{apps/swtimers.c} and \texttt{apps/tickless.c}: the five programs.
+\end{itemize}
+Every file in the solution folder is commented line by line. If these notes and the code ever disagree, \textbf{the code is the reference}. The resources of the week: the lecture notes, a self-assessment, the starting code and the full solution. The next lab is about timers. At the end of the second lecture the professor also announced an update of the project requirements, after a group found a typo in one of them: check it.
+
+\paragraph{Before the next class.}
+\begin{itemize}
+    \item Redo the reload and prescaler computations on paper, and check them against the values in \texttt{apps/timerisr.c}.
+    \item Change the period of TIMER0 in \texttt{week-10/solution}: predict the ticks between two lines of the trace, then run it.
+    \item Move the priority of the handler to each level, and find where the assertion starts.
+    \item Add a second one-shot timer to \texttt{swtimers}, and predict when it fires.
+    \item Work through the self-assessment without looking at the solutions first.
+\end{itemize}
+
+\section{A prova di coglione}
+Nella settimana 3 gli handler li scrivevamo a mano, per un kernel dove nessun task si blocca mai su un dispositivo. Nelle settimane 8 e 9 i task si bloccavano su semafori e code, ma li svegliavano solo altri task. Questa settimana si mettono insieme le due cose: \textbf{un handler che sveglia un task}. In più si parla di \textbf{tempo}: timer hardware, tick, timer software. Il percorso è diviso in tre unità.
+\begin{itemize}
+    \item \textbf{Unità 1: tempo e interrupt (solo carta).} Come funziona un timer hardware e come si calcola il suo valore di RELOAD, come si sceglie il tick, di che cosa è fatta la latenza di un interrupt, perché l'handler deve essere corto, quali interrupt possono chiamare il kernel. Sono esercizi d'esame.
+    \item \textbf{Unità 2: interrupt che svegliano task.} Un handler della UART che passa byte a un task con uno stream buffer, un handler di TIMER0 che sveglia un task con una notifica, e che cosa succede se l'handler ha una priorità illegale.
+    \item \textbf{Unità 3: timer software e tickless idle.} I timer ``virtuali'' di FreeRTOS, perché le loro callback non devono mai bloccare, e come il kernel spegne il tick per risparmiare energia.
+\end{itemize}
+In breve: interrupt e timer all'esame ci sono \textbf{di sicuro}, una domanda nella prima parte, e il programma della seconda parte (per chi non ha il progetto) usa \textbf{sempre} dei timer.
+
+\subsection{Unità 1}
+\subsubsection*{1. Il timer hardware}
+Un timer è un \textbf{contatore pilotato da un clock}: a ogni ciclo scende di uno, quindi misura il tempo senza usare la CPU. Quando arriva a 0 \textbf{scade} e genera un interrupt.
+\begin{itemize}
+    \item \textbf{Periodico} (auto-reload): a 0 ricarica il valore iniziale e riparte. \textbf{One-shot}: a 0 si ferma.
+    \item \textbf{Compare}: alcune schede danno un secondo evento quando il contatore passa una soglia (per reagire in anticipo, o generare forme d'onda). La nostra \textbf{no}: al massimo un one-shot più corto e poi riprogrammi a mano.
+    \item Sulla nostra scheda (clock 25 MHz, un conteggio $= 40$ ns): \textbf{TIMER0/TIMER1} 32 bit, niente prescaler, sempre periodici, IRQ 8 e 9; \textbf{dual timer} 16 o 32 bit, prescaler $\div$\,1/16/256, anche one-shot, IRQ 10.
+    \item L'informazione più importante della tabella è il \textbf{numero di IRQ}: dice in quale voce della vector table va l'indirizzo dell'handler.
+\end{itemize}
+
+\subsubsection*{2. Il prescaler}
+Un piccolo contatore tra il clock e il timer: con $\div$\,16 il timer avanza una volta ogni 16 cicli. Di solito potenze di 2 ($\div$\,16 = 4 bit, $\div$\,256 = 8 bit), fissati dall'hardware.
+\begin{itemize}
+    \item \textbf{Guadagni portata} (periodi più lunghi con gli stessi bit), \textbf{perdi risoluzione}: il passo diventa 40 ns, 640 ns, 10.24 $\mu$s.
+    \item Valori da ricordare: 16 bit $\div$\,1 $\to$ 2.62 ms; 16 bit $\div$\,256 $\to$ 671 ms; 32 bit $\div$\,1 $\to$ 171.8 s; 32 bit $\div$\,256 $\to$ 12.2 h.
+\end{itemize}
+
+\subsubsection*{3. La formula del RELOAD}
+\begin{center}
+\fbox{\parbox{0.8\textwidth}{\centering $\textit{periodo} = (\textit{RELOAD} + 1) \times \textit{prescaler} / \textit{clock}$ \qquad $\textit{RELOAD} = \textit{conteggi} - 1$}}
+\end{center}
+\begin{itemize}
+    \item Il \textbf{+1}: il contatore passa anche per lo 0, quindi da RELOAD a 0 i valori sono RELOAD + 1.
+    \item Si risolve sempre in 4 passi: \textbf{formula, sostituzione, controllo, risposta}. All'esame contano i passi.
+    \item \textbf{Unità}: tutto in secondi e hertz prima di moltiplicare.
+    \item \textbf{Controllo}: ci sta nei bit del contatore? (16 bit: al massimo 65,536 conteggi). Il valore va \textbf{arrotondato} a un intero: c'è sempre un piccolo errore.
+    \item Con il dual timer prova i prescaler \textbf{dal più piccolo}: il primo che ci sta ha il passo più piccolo, quindi l'errore più piccolo.
+\end{itemize}
+\esem TIMER0, 50 ms: $0.050 \times 25{,}000{,}000 = 1{,}250{,}000$, RELOAD $= 1{,}249{,}999$ (serve un contatore a 32 bit). Dual timer a 16 bit, 100 ms: $\div$\,256 $\to$ 9,765.6 $\approx$ 9,766, LOAD $= 9{,}765$, periodo reale 100.004 ms. 1 s a 16 bit: \textbf{nessuna soluzione}, nemmeno con $\div$\,256 (97,656 conteggi): si usa il 32 bit o si contano più interrupt.\nl
+\attn dimenticare il $-1$ sbaglia di un conteggio: 40 ns senza prescaler, ma 10.24 $\mu$s con $\div$\,256.
+
+\subsubsection*{4. Il tick: risoluzione contro overhead}
+Il tick è SysTick (24 bit, dentro il core), programmato dal kernel. La frequenza è \path{configTICK_RATE_HZ}, cioè 100 Hz: un tick dura 10 ms.
+\begin{itemize}
+    \item \textbf{Risoluzione}: il kernel conta solo tick interi. \textbf{Jitter}: \texttt{vTaskDelay( n )} dorme \textbf{tra $n-1$ e $n$ tick}, perché la chiamata cade in un punto qualsiasi del tick.
+    \item Per dormire \textbf{almeno} $T$: $n = \lceil T / \textit{tick} \rceil + 1$. \esem almeno 25 ms con tick da 10 ms $\to$ \texttt{vTaskDelay( 4 )} (dorme 30--40 ms; con 3 potrebbe dormire solo 20).
+    \item \textbf{Overhead}: CPU usata $=$ durata dell'handler $\times$ frequenza del tick. Handler da 5 $\mu$s: 0.05\% a 100 Hz, 0.5\% a 1 kHz, 5\% a 10 kHz, 50\% a 100 kHz.
+    \item Regola: il tick \textbf{più lento} che dà la risoluzione che ti serve; per tempi più corti di qualche tick, un timer hardware.
+\end{itemize}
+
+\subsubsection*{5. La latenza di un interrupt}
+Somma dei pezzi, in cicli (1 ciclo $= 40$ ns):
+\begin{itemize}
+    \item fino alla prima riga dell'\textbf{handler}: tempo mascherato (la \textbf{sezione critica più lunga}: l'interrupt può arrivare appena è iniziata) $+$ ingresso hardware (\textbf{12 cicli}, 8 registri salvati, 0.48 $\mu$s, sempre);
+    \item fino alla prima riga del \textbf{task}: aggiungi handler $+$ cambio di contesto.
+\end{itemize}
+\esem $500 + 12 = 512$ cicli $= 20.48\ \mu$s; $512 + 200 + 100 = 812$ cicli $= 32.48\ \mu$s. Il pezzo più grande di solito è il tempo mascherato, ed è quello che controlla il programmatore.
+
+\subsubsection*{6. Deferred interrupt e funzioni \texttt{FromISR}}
+\begin{itemize}
+    \item \textbf{Handler cortissimo}: pulisce l'interrupt, prende i dati, sveglia un task. \textbf{Il lavoro va in un task}: ha una priorità, può bloccarsi, può essere prelazionato, entra nell'analisi di schedulabilità.
+    \item L'handler fa parte del kernel: \textbf{mai le funzioni normali} (possono bloccare, e bloccare l'handler blocca tutto il sistema). Solo le gemelle \texttt{...FromISR}: \textbf{non bloccano} (riescono subito o falliscono, niente timeout) e \textbf{dicono se hanno svegliato} un task più urgente (\texttt{\&woken}).
+    \item Usare la versione normale in un handler di solito ``funziona'': si rompe solo in rari casi, lontano dalla causa. È vietato e basta.
+    \item Un \textbf{mutex} non si usa da un handler (ha proprietario ed ereditarietà): semaforo, notifica, coda o stream buffer.
+\end{itemize}
+
+\subsubsection*{7. Quali interrupt possono chiamare il kernel}
+Il kernel protegge le sue liste con sezioni critiche; un interrupt non mascherato che le tocca a metà le \textbf{corrompe}. Quindi maschera gli interrupt che lo possono chiamare, ma \textbf{solo fino a una soglia}:
+\begin{center}
+\small
+\begin{tabular}{P{0.17} P{0.38} P{0.33}}
+    \hline
+    \textbf{Livello NVIC} & \textbf{Che cosa vuol dire} & \textbf{Può chiamare \texttt{FromISR}?} \\
+    \hline
+    0--4 & sopra il limite: il kernel non li maschera mai, latenza piccola e costante & \textbf{no} \\
+    5--6 & al limite o sotto: mascherati da BASEPRI nelle sezioni critiche & sì \\
+    7 & il kernel stesso: tick e PendSV & (non usarlo) \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{itemize}
+    \item Il limite è \texttt{configMAX\_SYSCALL\_INTERRUPT\_PRIORITY} $= 191 = $ \texttt{0xBF}: contano solo i \textbf{3 bit alti} ($101 = $ livello 5). \textbf{Numero più basso $=$ più urgente.}
+    \item \texttt{IRQ\_PRIO\_LEGAL} $=$ \texttt{0xC0} (livello 6), \texttt{IRQ\_PRIO\_TOO\_HIGH} $=$ \texttt{0x20} (livello 1).
+    \item \attn la priorità di default è \textbf{0}, la più urgente: impostala sempre \textbf{prima} di abilitare l'interrupt.
+    \item \textbf{PRIMASK} (settimana 3) è un bit e maschera tutto; \textbf{BASEPRI} è una soglia: FreeRTOS ci scrive il limite, e i livelli 0--4 continuano a girare.
+    \item Due domande: l'handler chiama il kernel? Sì $\to$ livello 5 o 6. No $\to$ è così urgente da non poter aspettare una sezione critica? Sì $\to$ 0--4; no $\to$ 5 o 6 va bene.
+\end{itemize}
+
+\subsection{Unità 2}
+\subsubsection*{1. Lo schema dell'handler (da sapere a memoria)}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+BaseType_t woken = pdFALSE;            /* 1. per ora nessun task da svegliare */
+/* 2. pulisci l'interrupt del dispositivo (INTSTATUS), o riparte subito */
+/* 3. una chiamata ...FromISR( ..., &woken ): passa i dati o un token */
+portYIELD_FROM_ISR( woken );           /* 4. se serve, cambio di contesto appena finisce */
+\end{lstlisting}
+\begin{itemize}
+    \item La pulizia non è automatica perché a volte vuoi uscire senza aver servito l'interrupt, e ricordartene. Si fa con i registri della scheda (BSP, le strutture \texttt{CMSDK\_...}).
+    \item Senza lo yield il task svegliato aspetterebbe il prossimo tick, fino a 10 ms. Lo yield \textbf{non cambia task lui}: rende pendente PendSV, che fa lo switch appena l'handler finisce.
+    \item \texttt{portYIELD} normale in un handler \textbf{no}: è una funzione del kernel, serve la versione \texttt{\_FROM\_ISR}. ``port'' = dipende dalla CPU.
+\end{itemize}
+
+\subsubsection*{2. Il task differito}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+nvic_set_priority( irq, IRQ_PRIO_LEGAL );   /* prima il livello */
+nvic_enable( irq );                         /* poi abiliti, e avvii il dispositivo */
+for( ;; ) { attesa( ..., portMAX_DELAY ); lavoro; }
+\end{lstlisting}
+L'attesa deve essere \textbf{la coppia} della chiamata dell'handler:
+\begin{itemize}
+    \item \texttt{xStreamBufferSendFromISR} $\leftrightarrow$ \texttt{xStreamBufferReceive};
+    \item \texttt{vTaskNotifyGiveFromISR} $\leftrightarrow$ \texttt{ulTaskNotifyTake};
+    \item \texttt{xSemaphoreGiveFromISR} $\leftrightarrow$ \texttt{xSemaphoreTake}.
+\end{itemize}
+Lato handler la \texttt{FromISR}, lato task la normale (una \texttt{ulTaskNotifyTakeFromISR} non esiste: un handler non può aspettare).
+
+\subsubsection*{3. \texttt{uartrx}: la UART con lo stream buffer}
+\begin{itemize}
+    \item Handler: \texttt{INTSTATUS = UART\_INT\_RX}, poi \texttt{while( STATE \& RXBF )} legge \texttt{DATA} e fa \texttt{xStreamBufferSendFromISR( xBytes, \&c, 1, \&woken )}. Il \texttt{while} perché nel frattempo possono essere arrivati più byte (la FIFO della UART).
+    \item Stream buffer: una coda di byte, \textbf{un solo scrittore e un solo lettore}; \texttt{xStreamBufferCreate( dimensione, trigger )}, il trigger è quanti byte servono per svegliare chi legge.
+    \item Il task non fa mai polling: dorme in \texttt{xStreamBufferReceive}. Con la pipe esce \texttt{(tick 1)} per tutte e due le righe: i byte arrivano tutti insieme e probabilmente basta un interrupt.
+    \item Abilitare l'interrupt nel NVIC e abilitare la ricezione della UART sono due cose diverse.
+\end{itemize}
+
+\subsubsection*{4. \texttt{timerisr}: un timer sveglia un task}
+\begin{itemize}
+    \item TIMER0 ogni 50 ms (\texttt{RELOAD\_50MS} $= 1{,}249{,}999$). L'handler: \texttt{INTSTATUS = 1}, \texttt{vTaskNotifyGiveFromISR( xProcessing, \&woken )}, yield. Il timer non manda dati: basta un ``segnale''.
+    \item Traccia: ogni 5 tick B $\to$ P $\to$ B. L'handler non compare nella traccia (registra solo i task).
+    \item Il task \texttt{Timer} che compare a tick 0 è il timer service task: c'è perché questa settimana \texttt{configUSE\_TIMERS} $= 1$ (priorità 3). Senza timer software resta bloccato per sempre.
+\end{itemize}
+
+\subsubsection*{5. \texttt{badprio}: la priorità illegale}
+Lo stesso programma con l'handler a \texttt{0x20} (livello 1): \texttt{ASSERT failed: ...port.c:742}. Il controllo è \texttt{vPortValidateInterruptPriority}, chiamato dalle \texttt{FromISR}: legge IPSR (TIMER0 $=$ eccezione 24), legge il byte di priorità nel NVIC, e pretende che sia $\geq$ \texttt{0xA0}. $\texttt{0x20} < \texttt{0xA0}$: si ferma. Con \texttt{DEMO=fixed} (\texttt{0xC0}) funziona. Senza questo controllo il programma sembrerebbe funzionare, fino al giorno in cui l'interrupt cade dentro una sezione critica.
+
+\subsubsection*{6. Che cosa fa il kernel}
+\begin{itemize}
+    \item \texttt{xPortSysTickHandler} (livello 7): BASEPRI al limite, \texttt{xTaskIncrementTick}, e se serve rende pendente PendSV.
+    \item Il cambio di contesto lo fa sempre \textbf{PendSV} (livello 7), quindi solo dopo che tutti gli altri handler sono finiti.
+    \item La vector table in FreeRTOS è un \textbf{array in C} (\texttt{bsp/startup.c}): IRQ $n$ alla parola $16 + n$. Gli handler sono \texttt{weak}: se non li scrivi, valgono \texttt{Default\_Handler}.
+\end{itemize}
+
+\subsection{Unità 3}
+\subsubsection*{1. Timer software}
+Timer ``virtuali'': quanti ne vuoi (memoria permettendo), stessa idea dei timer hardware (auto-reload o one-shot), ma:
+\begin{itemize}
+    \item risoluzione \textbf{di un tick} (10 ms): per tempi più corti, un timer hardware;
+    \item \textbf{niente interrupt e niente task per ogni timer}: tutti girano in \textbf{un solo task}, il timer service task;
+    \item meno precisi: è software, può essere ritardato da lavoro più urgente.
+\end{itemize}
+
+\subsubsection*{2. Il timer service task e la coda dei comandi}
+\begin{itemize}
+    \item Creato dal kernel se \texttt{configUSE\_TIMERS} $= 1$: nome \texttt{"Timer"}, priorità \texttt{configTIMER\_TASK\_PRIORITY} (3 qui). Tiene i timer attivi in una lista ordinata per scadenza, dorme fino alla prima scadenza o al prossimo comando, poi esegue le \textbf{callback una dopo l'altra}.
+    \item \texttt{xTimerCreate} \textbf{crea soltanto} (non avvia, non manda comandi). \texttt{xTimerStart}, \texttt{xTimerReset}, \texttt{xTimerStop} \textbf{mandano un comando} nella coda e ritornano quando il comando è in coda, non quando il timer parte. Il secondo parametro è quanto aspettare se la coda è piena.
+    \item La scadenza si conta dal \textbf{momento della chiamata}: un sistema carico ritarda la callback, non la scadenza.
+    \item Il tick muove solo il tempo: non ``aggiorna'' ogni timer.
+    \item Configurazione: \texttt{configUSE\_TIMERS} (l'unica che devi davvero cambiare: di default è 0), il nome, la priorità, \texttt{configTIMER\_QUEUE\_LENGTH} (memoria!), \texttt{configTIMER\_TASK\_STACK\_DEPTH} (le callback usano questo stack). E \texttt{\#include "timers.h"}.
+\end{itemize}
+
+\subsubsection*{3. \texttt{swtimers}}
+\begin{itemize}
+    \item Callback: \texttt{static void nome( TimerHandle\_t xTimer )}. L'handle serve se una callback è condivisa da più timer; se non lo usi, \texttt{( void ) xTimer;} toglie il warning.
+    \item Blink 100 tick (auto-reload, \texttt{FPGAIO\_LED \^{}= 1}), beat 40 tick (auto-reload), timeout 300 tick (\textbf{one-shot}). Avviati in \texttt{main} con attesa 0 (lo scheduler non gira ancora).
+    \item La callback stampa \texttt{in task Timer}: gira nel timer service task, non in un interrupt, quindi può usare le API normali.
+    \item \textbf{Timeout} $=$ one-shot che resetti: ogni reset sposta la scadenza a \emph{adesso} $+ 300$. Senza tasti scade a 300; con tasti a 100, 200, 300 scade a \textbf{600}.
+    \item Un one-shot già scaduto \textbf{riparte} con \texttt{xTimerReset} (come con \texttt{xTimerStart}).
+\end{itemize}
+
+\subsubsection*{4. La callback che blocca (\texttt{DEMO=blocking})}
+\texttt{vTaskDelay} dentro una callback addormenta \textbf{tutto} il timer service task: nessun beat tra 100 e 200, poi \textbf{tre beat al tick 200} (quelli di 120, 160, 200, eseguiti in ritardo uno dopo l'altro). Il task della tastiera invece è puntuale (è un task normale). Nessun errore, warning o assert: te ne accorgi in produzione o all'esame. Se un timer richiede lavoro lungo, la callback dà un token a un task, come un handler.
+
+\subsubsection*{5. Basso consumo e tickless idle}
+\begin{itemize}
+    \item \textbf{Sleep} (si ferma il clock della CPU, sveglia con qualsiasi interrupt, pochi cicli), \textbf{deep sleep} (anche gran parte degli altri clock, sveglia con timer a basso consumo o pin), \textbf{standby} (anche la memoria: il contenuto \textbf{si perde}, è come un reset). Su Cortex-M3 \texttt{wfi} addormenta la CPU.
+    \item Il tick periodico sveglia la CPU 100 volte al secondo anche se non c'è niente da fare. \textbf{Tickless idle} (\texttt{configUSE\_TICKLESS\_IDLE} $= 1$, con \texttt{DEMO=tickless}): se tutti i task dormono almeno 2 tick, il port (\texttt{vPortSuppressTicksAndSleep}) ferma il tick, programma SysTick per molto dopo, fa \texttt{wfi}, e al risveglio aggiunge i tick saltati (\texttt{vTaskStepTick}).
+    \item Al massimo $2^{24} / 250{,}000 = 67$ tick per sonno (i 671 ms di SysTick). Quindi 200 tick di sonno $=$ \textbf{3 sonni} (67, 67, 66) $=$ \textbf{3 interrupt invece di 200}; per ogni sonno il port aggiunge 66 (o 65) tick e l'interrupt finale ne conta 1: $197 + 3 = 200$.
+    \item Il tick count si muove comunque di 200: il tempo non si perde. QEMU non misura la potenza: la prova è il conteggio degli interrupt (\texttt{ulTickHookCount}, \texttt{ulSleepCount}).
+\end{itemize}
+
+\subsubsection*{Promemoria API della settimana}
+\begin{center}
+\footnotesize
+\begin{tabular}{P{0.5} P{0.42}}
+    \hline
+    \textbf{chiamata} & \textbf{a che cosa serve} \\
+    \hline
+    \texttt{BaseType\_t woken = pdFALSE;} \dots\ \texttt{portYIELD\_FROM\_ISR( woken );} & inizio e fine di ogni handler che chiama il kernel \\
+    \texttt{xStreamBufferCreate( size, trigger )} & coda di byte, uno scrittore e un lettore (\texttt{"stream\_buffer.h"}) \\
+    \texttt{xStreamBufferSendFromISR( b, data, n, \&woken )} & dall'handler: scrive senza bloccare \\
+    \texttt{xStreamBufferReceive( b, data, n, timeout )} & dal task: dorme finché arrivano i byte \\
+    \texttt{vTaskNotifyGiveFromISR( task, \&woken )} / \texttt{ulTaskNotifyTake( pdTRUE, portMAX\_DELAY )} & notifica dall'handler / attesa nel task \\
+    \texttt{nvic\_set\_priority( irq, IRQ\_PRIO\_LEGAL )}, \texttt{nvic\_enable( irq )}, \texttt{timer0\_start( reload )} & aiuti del corso (\texttt{bsp/board.h}) \\
+    \texttt{xTimerCreate( name, period, autoReload, id, cb )} & crea un timer software (\texttt{"timers.h"}), non lo avvia \\
+    \texttt{xTimerStart( t, wait )} / \texttt{xTimerReset( t, wait )} / \texttt{xTimerStop( t, wait )} & mandano un comando al timer service task \\
+    \texttt{pcTaskGetName( NULL )} & nome del task che sta eseguendo \\
+    \texttt{configUSE\_TIMERS}, \texttt{configUSE\_TICK\_HOOK}, \texttt{configUSE\_TICKLESS\_IDLE} & le nuove impostazioni di \texttt{FreeRTOSConfig.h} \\
+    \texttt{make APP=x DEMO=y run} & programma e variante (\texttt{fixed}, \texttt{blocking}, \texttt{tickless}) \\
+    \hline
+\end{tabular}
+\end{center}
+
+% ripristina l'impostazione di pagina salvata all'inizio del capitolo
+\makeatletter\let\@texttop\wixSavedTextTop\let\@textbottom\wixSavedTextBottom\makeatother

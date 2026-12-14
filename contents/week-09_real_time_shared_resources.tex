@@ -1,0 +1,1306 @@
+\chapter{Real-time scheduling with shared resources}
+% Pagine ad altezza naturale in questo capitolo (come nella week 8): l'impostazione precedente
+% viene salvata qui e ripristinata in fondo al capitolo.
+\makeatletter\let\wixSavedTextTop\@texttop\let\wixSavedTextBottom\@textbottom\makeatother
+\raggedbottom
+
+\section{Where we are}
+In weeks 5 and 6 tasks were scheduled with priorities, under one assumption written in a slide: the tasks are \textbf{independent}, they never share anything. In week 8 shared data was protected with locks, correctly, without looking at priorities. That broke the assumption: the scheduling algorithms of weeks 5 and 6 were built on something that no longer holds. This week puts the two together: first the \textbf{implications} of breaking the assumption, then the \textbf{solutions} a scheduler can implement, and the one FreeRTOS implements.
+\begin{itemize}
+    \item \textbf{Unit 1, Shared resources in real-time scheduling} (on paper): how a high-priority task can end up waiting for a low-priority one; four protocols that limit this wait; how to compute the time a task can stay blocked under each one, and how to add it to the response-time analysis.
+    \item \textbf{Unit 2, Theory predicts, FreeRTOS measures}: what time means inside QEMU, and how to make it repeatable. Then the task set of week 6 runs under FreeRTOS, and its trace is compared with the paper schedule and with the tool; a detector for missed deadlines completes the program.
+    \item \textbf{Unit 3, Inversion in FreeRTOS}: priority inversion in a real program, removed with a mutex; the ceiling done by hand; and two lighter ways to synchronize tasks, task notifications and event groups.
+\end{itemize}
+The week had two lectures. The first (Units 1 and 2) was shorter on purpose, to leave time at the end for questions on the project. The second (Unit 3) was given by Prof.\ Savino, and it opened with the corrected slides of the PCP example, which had a mistake in the first lecture: these notes use the corrected version.
+
+\section{Unit 1 - Shared resources in real-time scheduling}
+The whole unit is on paper. The goal: draw a schedule under each protocol, compute blocking times, and use them in the response-time analysis.
+
+\subsection{A high-priority task can wait for a low-priority one}
+Real-time schedulers decide mainly by \textbf{priority}, and they are designed so that a high-priority task has more chances to run. But as soon as a task, \textbf{whatever its priority}, is stopped on a shared resource, it can stop other tasks too.
+
+Tasks share resources: a buffer, a device, a set of variables. A \textbf{critical section} is the code that uses a resource, protected by a lock (a mutex, a semaphore: whatever mechanism we choose). Suppose that the low-priority task L locks a shared variable, maybe only because it started first; then the high-priority task H arrives. H preempts L, runs, and soon it needs the same lock. It hits the barrier of the lock and must wait for L, even though it has the higher priority. If L's section is long, this is a real issue: H was given a high priority for a reason, and a low-priority task is now stopping it.
+\begin{center}
+\fbox{\parbox{0.85\textwidth}{\centering \textbf{Priority inversion}: a task waits for a task of \textbf{lower} priority.}}
+\end{center}
+A task that waits like this is \textbf{blocked}. Do not confuse it with \textbf{preempted}:
+\begin{itemize}
+    \item a \textbf{preempted} task waits for a task of \emph{higher} priority, and that is normal: it is what priorities are for;
+    \item a \textbf{blocked} task waits for a task of \emph{lower} priority, because of a resource.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-blocked-vs-preempted.png}
+    \caption{Two kinds of waiting. On the left L waits while H runs: H has the higher priority, so this is preemption. On the right H waits while L runs: L holds S, which H needs at tick 3, so the higher priority waits for the lower one.}
+\end{figure}
+The scheduler itself works perfectly here: every time it picks H, H cannot go on, and it gives the CPU back. The problem is not in the scheduling algorithm, it is in the \textbf{block}.
+
+\paragraph{A short inversion cannot be avoided.} No technique guarantees 100\% that it never happens: if L is in the middle of its critical section, H must let it finish, or the data would be left half changed. The real question is \textbf{for how long} H is blocked. If the block is short, it eats a bit of \textbf{slack}: in a real application you never go to 100\% of utilization, you always keep a bit of slack to absorb small delays, and that is fine. If it becomes too long, the schedule is broken.
+\begin{center}
+\fbox{\parbox{0.85\textwidth}{\centering The \textbf{blocking time} $B$ of a task is the longest time it can stay blocked.}}
+\end{center}
+To check deadlines we must be able to compute $B$, so that we can decide whether it is affordable. So we want it short, and we want a rule for it.
+
+\subsection{Unbounded priority inversion}
+Four tasks, ordered by priority and released at different times; B and D share a resource S. Even if D has the lowest priority, at tick 0 nothing else is ready, so D runs.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-unbounded.png}
+    \caption{No protocol. Top: the chart of the slides. Bottom: the same, with one more medium task X that does not use S either. Arrows are the arrivals; the letter in a cell is the resource held. Every medium task that arrives while D holds S adds its whole execution to the wait of B.}
+\end{figure}
+Read the top chart as a causal chain, slot by slot:
+\begin{itemize}
+    \item D, the lowest, starts at 0. At 1 it enters its critical section: it locks S.
+    \item A arrives at 2 and runs, because it has the highest priority. A shares nothing with D, so it has no problem: it runs its one unit and completes.
+    \item B arrives at 3, and it is the highest ready task, so it runs one slot. At 4 it needs S, which D holds: it blocks. Its section is short (one unit), but S is already locked.
+    \item Exactly when B gives up the CPU, C arrives. C has a higher priority than D, so it preempts D and runs its two units: C does not use S, so it has no problem. D cannot go on, so it cannot release S.
+    \item Only at 6 D runs again, for the three units left in its section. At 9 it unlocks S, and this is the first moment when B is not blocked any more: B runs its section and finishes, then D completes.
+\end{itemize}
+B waits for D, and that is fair: D holds the resource. But B also waits for C, which has nothing to do with S. Two takeaways:
+\begin{itemize}
+    \item \textbf{Priority inversion is very easy to create.}
+    \item \textbf{The more tasks of medium priority there are between two tasks that share something, the longer the high-priority one waits.} Add another independent task between B and D (task X in the bottom chart): when C finishes, X runs too, or the other way round, depending on their priorities.
+\end{itemize}
+If nothing changes in the scheduler, the wait has \textbf{no limit}: the inversion is \textbf{unbounded}. It is almost impossible to predict the longest blocking time, because it depends on how many tasks there are and on when they are released.
+
+\subsection{Four protocols, one task set}
+Luckily, small modifications to the scheduling algorithm can handle priority inversion. A \textbf{protocol} is a rule that changes the priority of a task around its critical sections, to keep the blocking short. There are four, and as always with several techniques we trade the \textbf{complexity} of the technique against the \textbf{improvement} it gives: we start from something very simple but not very efficient, and end with something more complex and more efficient. To compare them, one task set for all of them, the one of the chart above (\texttt{examples/w9-shared.txt}):
+\begin{center}
+\small
+\begin{tabular}{l l c c l}
+    \hline
+    \textbf{Task} & \textbf{Priority} & \textbf{Arrives at} & \textbf{C} & \textbf{Critical section} \\
+    \hline
+    A & 4, the highest & 2 & 1 & none \\
+    B & 3 & 3 & 3 & S, from 1 for 1 \\
+    C & 2 & 4 & 2 & none \\
+    D & 1, the lowest & 0 & 6 & S, from 1 for 4 \\
+    \hline
+\end{tabular}
+\end{center}
+\texttt{S, from 1 for 4} means: after 1 unit of \textbf{execution}, the task holds S for 4 units\footnote{In class: ``the time unit after the release of the task where it wants to enter the critical section''. The offset counts units of \textbf{execution}, not of time: if the task is preempted before reaching it, the lock comes later on the time axis. In this week's examples the two readings give the same charts, because every task runs as soon as it is released.}.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-task-set.png}
+    \caption{The task set as units of execution. B and D are the two tasks that share S; the numbers under the bars count the units from 0.}
+\end{figure}
+One more word, needed by two of the protocols:
+\begin{center}
+\fbox{\parbox{0.85\textwidth}{\centering The \textbf{ceiling} of a resource is the highest priority among the tasks that use it.}}
+\end{center}
+The ceiling of S is 3, the priority of B. Task A has priority 4, above the ceiling, and it does not use S. The four protocols: \textbf{NPP} (non-preemptive), \textbf{HLP} (highest locker), \textbf{PIP} (priority inheritance), \textbf{PCP} (priority ceiling).
+
+\subsection{NPP: the non-preemptive protocol}
+\begin{center}
+\fbox{\parbox{0.85\textwidth}{\centering \textbf{The rule}: a task that holds a resource cannot be preempted by anybody.}}
+\end{center}
+The simplest rule to implement. The idea: once a task enters a critical section, let it run as fast as possible, to release the section. In the chart without protocol the problem was that D entered its section and then the scheduler preempted it; so we \textbf{block preemption} while a task is in a critical section, and we do not care whether a task with a higher priority is ready.
+\begin{itemize}
+    \item \textbf{How to implement it}: in the scheduler we built, very easily. At every tick, if the running task holds a resource, do not run the scheduling part: go back at once. If the system is not too sensitive to external events, you could even \textbf{disable the interrupts}, because without interrupts there is no preemption.
+    \item When the task leaves the section, everything is restored to a normal, priority-based scheduler.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-npp.png}
+    \caption{NPP: D D D D D A B B B C C D. The lower strip is the priority of D: while D holds S nothing can preempt it, as if its priority were above everybody's.}
+\end{figure}
+D locks S at 1 and runs its four units of section without interruption, so C cannot prolong the inversion. At 5 D leaves the section, and the scheduler is priority based again: there are four tasks ready, so it jumps at once to A, the highest; then B, which needs S, and S is now free; then C; and finally D. The price is that \textbf{A waits too}, although it does not use S at all: stopping every preemption stops everybody.
+
+\paragraph{Blocking time:} the longest critical section of \textbf{any} lower-priority task, on \textbf{any} resource. Here the longest is the one of D, so $B_A = B_B = B_C = 4$, and $B_D = 0$\footnote{In class the professor counted 1, 2, 3, 4, 5 for C, and said he would fix the slide. The slide is right: C arrives at 4 and starts at 9, so it waits 5 ticks, but only one of them (4 to 5) is blocking by D. From 5 to 9 C waits for A and B, which have a higher priority: that is preemption, counted in the interference term of the response-time analysis, not in $B$. $B_C = 4$ is the bound: if C arrived at 1, just after D locks S, it would wait 4 ticks for D.}. In this run A waits 3 ticks (2 to 5) and B 2 (3 to 5), less than the bound: the bound is the worst case.
+
+NPP is an improvement, but if a critical section is very long it can still introduce a long delay, and it blocks tasks that have nothing to do with the resource.
+
+\subsection{HLP: the highest locker protocol}
+\begin{center}
+\fbox{\parbox{0.85\textwidth}{\centering \textbf{The rule}: when a task locks a resource, its priority goes up at once to the \textbf{ceiling} of that resource. When it unlocks, the priority comes back.}}
+\end{center}
+This protocol is also called the \textbf{immediate priority ceiling}. When D locks S, the scheduler raises its priority to the ceiling of S: S is shared by D and B, so D goes up to the priority of B.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-hlp.png}
+    \caption{HLP: D D A D D D B B B C C D. D goes up to 3 as soon as it locks S, before anybody waits, and comes back to 1 when it unlocks.}
+\end{figure}
+\begin{itemize}
+    \item D runs, because there is nothing else, and enters its section. As with no protocol, when A arrives at 2 with its very high priority, the scheduler jumps to it: A is \textbf{above the ceiling}, so it runs at once (under NPP it waited).
+    \item Now B and D have the \textbf{same priority}. What happens depends on the scheduler: assume \textbf{no round robin} among tasks of equal priority (FreeRTOS can have one, Unit 3 comes back to it). Then the scheduler keeps running the task already in its critical section: D runs its three remaining units.
+    \item When D leaves the section its priority goes down again, and the scheduler is immediately free to run B, then C, and D ends.
+\end{itemize}
+The difference from NPP is only \textbf{how high} the priority goes: up to the ceiling, not above everything. A slight improvement: every task with a priority \textbf{above the ceiling} of the shared resource runs according to its priority, while the intermediate tasks cannot create problems, because the raised priority overtakes them, and the holder frees the section as fast as possible. Still, B could run its first (non-critical) unit before D finishes, and HLP delays the whole of B.
+
+\paragraph{Blocking time:} the longest critical section of a lower-priority task, on a resource whose \textbf{ceiling is at least the priority of the task}. Here $B_A = 0$, because the ceiling of S is below A; $B_B = B_C = 4$, and $B_D = 0$.
+
+\subsection{PIP: the priority inheritance protocol}
+PIP reacts only to \textbf{actual} contention:
+\begin{enumerate}
+    \item A high-priority task asks for a lock held by a lower-priority task, and blocks.
+    \item The holder temporarily \textbf{inherits} the highest priority of the tasks it blocks, until it unlocks. Unrelated medium-priority tasks can no longer preempt it.
+    \item The holder finishes the critical section and unlocks: the blocked task wakes, and the holder loses the inherited priority.
+\end{enumerate}
+PIP does not prevent the first block; it prevents medium-priority work from extending it.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pip.png}
+    \caption{PIP: D D A B D D D B B C C D. D goes up only at tick 4, when B really blocks on S.}
+\end{figure}
+The beginning is the same as HLP, and A runs at 2 because it is the highest. The difference comes at 3: the scheduler sees that B has something to run that is \textbf{not} in the critical section, so it lets B run up to the point where it needs S. Only then, when B blocks, does the priority of D go up, so D finishes its section; as soon as D unlocks, B is free to take S. There are now two ways to be blocked:
+\begin{itemize}
+    \item B is blocked \textbf{directly}: it wants S, and D holds it.
+    \item C does not use S, and it waits too, because D now runs above it. This is \textbf{push-through blocking}, and it is exactly what protects B from C.
+\end{itemize}
+The gain over HLP: if a task that shares something has a very small critical section, we do not delay the entire task, only the part that runs the critical section.
+
+\subsection{PIP: chained blocking and the blocking time}
+Under PIP a task can be blocked \textbf{more than once} in the same job: this is \textbf{chained blocking}. So its blocking time has two limits, and $B$ is the \textbf{smaller} of the two:
+\begin{itemize}
+    \item \textbf{per task}: each lower-priority task can block it at most once. Add the longest section of each one.
+    \item \textbf{per resource}: each resource can block it at most once. Add the longest section on each one.
+\end{itemize}
+A section can block a task if it belongs to a \textbf{lower-priority} task, and it is on a resource whose \textbf{ceiling is at least the priority} of the task. To show the difference between PIP and PCP we need a slightly more complex problem, with two resources: one four-task set, used for both protocols (\texttt{examples/w9-pcp.txt}). The periods set rate-monotonic priorities; the arrivals only define the illustrated timeline, and the periods are used later for the response-time analysis.
+\begin{center}
+\small
+\begin{tabular}{l c c c l}
+    \hline
+    \textbf{Task (priority)} & \textbf{Arrives} & \textbf{C} & \textbf{T} & \textbf{Critical section} \\
+    \hline
+    A (highest) & 3 & 2 & 8 & S, from 0 for 1 \\
+    B & 2 & 2 & 10 & Q, from 0 for 1 \\
+    C & 1 & 4 & 20 & S, from 0 for 3 \\
+    D (lowest) & 0 & 3 & 40 & Q, from 0 for 2 \\
+    \hline
+\end{tabular}
+\end{center}
+\texttt{S, from 0 for 3} means that the task tries to lock S as soon as it starts, and holds it for its first three units of execution. A and C share S, B and D share Q: the ceiling of S is the priority of A, and the ceiling of Q is the priority of B. This is a worst case: the start times differ, and the highest priority is the last to start. For task B, C can block it on S (3) and D on Q (2). Per task: $3 + 2 = 5$. Per resource: $3 + 2 = 5$. So $\mathbf{B_B = 5}$. The timeline shows why PIP still permits this chain:
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pip-chain.png}
+    \caption{PIP with two resources: D C D C C A A B B C D. The lower strip shows the priorities of C and D: each one goes up only while it blocks a higher task.}
+\end{figure}
+\begin{itemize}
+    \item D, the lowest, gets to start, and also to lock Q. At 1 C starts: it has a higher priority than D, so it preempts it, and it locks S, which is free.
+    \item At tick 2 B asks for Q and is \textbf{directly} blocked by D. D inherits B's priority, and releases Q.
+    \item At tick 3 A asks for S and blocks on C, so C inherits A's priority. C now runs ahead of B, even though C's base priority is lower: this is \textbf{push-through blocking}.
+    \item So one job of B is delayed by \textbf{two} lower-priority critical sections, D on Q and C on S. PIP limits each inversion, but it does not prevent the chain. The worst-case bound counts the full sections, $2 + 3 = 5$; this particular timeline contains less remaining work (1 tick by D, 2 by C).
+\end{itemize}
+Look also at the whole picture: the two lowest tasks run for four, five ticks before A and B can really run and use their resources. If inversion overrides the priorities you assigned for so long, why assign priorities at all? You gave A the highest priority because it is the most important task.
+
+\subsection{PCP: the priority ceiling protocol}
+PCP adds a \textbf{preventive test} to priority inheritance:
+\begin{enumerate}
+    \item The ceiling of a resource is the highest priority of any task that may use it.
+    \item Before locking \textbf{even a free resource}, compare the task's priority with the ceilings of all the resources held by \textbf{other} tasks (the highest of them is the \textbf{system ceiling}).
+    \item The lock is allowed only if the task's priority is \textbf{higher than every such ceiling}. Otherwise the task blocks \textbf{before} taking the lock, and the relevant holder inherits its priority.
+\end{enumerate}
+PIP asks ``who is blocked now?''; PCP also asks ``could this new lock later create a blocking chain?''. It is a \textbf{global} decision: not based only on the resources held by a single group of tasks, but on all of them. That is why PCP improves things when there is more than one shared resource. A way to remember it (Prof.\ Savino): with the test, the usage of Q and the usage of S are \textbf{put together}, almost as if they were one resource for the operating system.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pcp-test.png}
+    \caption{The test at the three locks of the PCP schedule. At tick 1 S is free, but D holds Q, whose ceiling is 3: C has priority 2, not above 3, so its lock is denied. At ticks 2 and 3 nothing is held by other tasks, so the locks are granted.}
+\end{figure}
+This is the hardest protocol of the week, so compare PIP and PCP on the same four tasks\footnote{In the first lecture the PCP slide was incomplete (task D and the arrival times were missing), and the professor could not run the example: ``I will fix the slide and we will analyse it tomorrow''. The next day Prof.\ Savino presented the corrected slides, used in these notes.}:
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pip-vs-pcp.png}
+    \caption{PIP (top) and PCP (bottom) on the same task set. Under PCP C is stopped \emph{before} it can hold S, so S is free when A arrives: A finishes at 5 instead of 7, B at 6 instead of 9.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{Under PIP}, D locks Q at 0 and C locks S at 1. B arrives at 2 and blocks on Q, so D inherits B's priority. A arrives at 3 and blocks on S, so C inherits A's priority. B is blocked directly by D, and then suffers push-through blocking from C.
+    \item \textbf{Under PCP}, C tries S at tick 1 while D still holds Q. C's priority is not higher than Q's ceiling, so C must wait \textbf{before} taking S; D inherits C's priority, needs one more tick to finish its section, unlocks Q and goes back to its own priority. C is still waiting, and B, which arrives at 2, runs and uses Q (one tick, for the sake of the example). At tick 3 A finds S free and nothing held, so the test lets it lock S at once.
+\end{itemize}
+So PCP stops C \emph{before} it can hold S and get in A's way. The advantage, with respect to PIP: A, the highest priority and the most important task, does its job at the time it was supposed to, as if nothing were shared. The others are pushed toward the end, but they follow the priorities that were assigned: C gets all its time to complete its work on S before D.
+\needspace{6\baselineskip}
+\paragraph{What PCP prevents.}
+\begin{itemize}
+    \item \textbf{No chained blocking.} A task is blocked at most once per job, by one critical section.
+    \item \textbf{No deadlock.} Take the two tasks of week 8, one taking S then Q, the other Q then S. While one of them holds its first resource, the ceiling of that resource is at least the priority of the other one (both use it), so the other cannot lock its first resource, and the cycle cannot start.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pcp-deadlock.png}
+    \caption{T1 (high) takes S then Q, T2 (low) takes Q then S. Under PIP each one ends up holding what the other wants: inheritance does not break the cycle. Under PCP T1's first lock is denied while T2 holds Q (ceiling of Q = priority of T1), so T2 can take S, finish, and release both.}
+\end{figure}
+\paragraph{Blocking time:} the longest critical section of a lower-priority task, on a resource whose ceiling is at least the priority of the task: \textbf{the same rule as HLP}. In the table of the PIP example, for task B: C on S (3) \textbf{or} D on Q (2), but not both in one job. The longest is 3, so $\mathbf{B_B = 3}$, against 5 under PIP.
+
+\paragraph{HLP on the same task set.} Run HLP on these four tasks and you get exactly the PCP schedule, D D B A A B C C C C D: D goes up to the ceiling of Q (3) when it locks at 0, so C cannot even preempt it at 1. HLP and PCP give the same blocking times; PCP raises priorities only when it must, HLP always, as soon as a task locks.
+
+\subsection{The four protocols, side by side}
+\begin{center}
+\footnotesize
+\begin{tabular}{P{0.21} P{0.14} P{0.14} P{0.18} P{0.18}}
+    \hline
+    & \textbf{NPP} & \textbf{HLP} & \textbf{PIP} & \textbf{PCP} \\
+    \hline
+    The priority goes up & to the top, at the lock & to the ceiling, at the lock & to the blocked task, when it blocks & as PIP, with a test at the lock \\
+    Blocks tasks that do not use the resource & all of them & up to the ceiling & only by push-through & only by push-through \\
+    Blocked how many times & once & once & more than once & once \\
+    Deadlock possible & no & no & yes & no \\
+    Needs to know the ceilings & no & yes & no & yes \\
+    Blocking time & longest of all & longest that can block & smaller of two sums & longest that can block \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-compare.png}
+    \caption{The first task set under each rule. With one resource PCP has nothing more to test than PIP, so it gives the PIP schedule. HLP and PIP give the same response times here, but by different routes.}
+\end{figure}
+On the first task set the four rules give these bounds (and the runs above stay below them):
+\begin{center}
+\small
+\begin{tabular}{l c c c c}
+    \hline
+    & $B_A$ & $B_B$ & $B_C$ & $B_D$ \\
+    \hline
+    NPP & 4 & 4 & 4 & 0 \\
+    HLP, PIP, PCP & 0 & 4 & 4 & 0 \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{itemize}
+    \item \textbf{NPP}: blocks all tasks, even those that do not use the shared resource; every task is blocked only once; it cannot create deadlocks; and it does \textbf{not need to know the ceilings}. This is a very important element: the operating system does not need to track anything. But the blocking can be very long.
+    \item \textbf{The ceilings} are the problem of the better solutions: to implement HLP or PCP you need to know \textbf{which task shares which resource}, and this must be either tracked by the operating system or defined by hand. Some operating systems (FreeRTOS is not one of them) force you to declare the shared resources explicitly, with statements in your code: you define a semaphore and you declare in advance that it is shared between task A and task B. This makes the life of the operating system easier.
+    \item \textbf{FreeRTOS}: its \textbf{mutex} implements one of these protocols (PIP) in a transparent way: FreeRTOS does not need to know who is sharing, and still offers a synchronization mechanism that avoids unbounded inversion. What do we pay? If the user does not state the shared resources by hand, the operating system must be more complex.
+    \item HLP and PCP give the same blocking time, but HLP is \textbf{much easier} to implement. Most real-time kernels offer inheritance in their mutexes, because the programmer does not have to declare the ceilings\footnote{POSIX offers both, as an attribute of a \texttt{pthread} mutex: \texttt{PTHREAD\_PRIO\_INHERIT} is PIP, \texttt{PTHREAD\_PRIO\_PROTECT} is HLP, with the ceiling set by the programmer for each mutex.}.
+    \item Each section counts with its \textbf{full length}, and an inner section does not add to the section around it. These blocking times are \textbf{upper limits}: a particular schedule may block a task for less.
+\end{itemize}
+\paragraph{The method, by hand.} For each task, list the critical sections of the \textbf{lower-priority} tasks, keep those on a resource whose ceiling is at least the priority of the task, then apply the rule of the protocol:
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-blocking-method.png}
+    \caption{The blocking times of the four-task set of the PIP and PCP examples. NPP takes the longest section of any lower-priority task; HLP and PCP the longest ``yes''; PIP adds one per task or one per resource, and keeps the smaller sum.}
+\end{figure}
+
+\subsection{Response-time analysis with blocking}
+The analysis of week 6 gets one new term:
+\[ R_i = C_i + B_i + \sum_{j \in hp(i)} \left\lceil \frac{R_i}{T_j} \right\rceil C_j \]
+Read it as three causes: $C_i$ is the task's own execution, $B_i$ the blocking by a lower-priority critical section, and the sum the \textbf{interference} of the higher-priority tasks. Start with $R_i^{(0)} = C_i + B_i$; each iteration counts the higher-priority jobs that fit in the window. Stop at a \textbf{fixed point} (two equal values), or when the value passes the deadline. For the task set of the PIP example, under PCP, the blocking times are $B_A = 3$, $B_B = 3$, $B_C = 2$, $B_D = 0$ (deadlines equal to the periods):
+{\verbatimscriptsize
+\begin{verbatim}
+A (C=2, D=8), no higher priority:  R = 2 + 3 = 5                                       5 <= 8   met
+B (C=2, D=10), higher: A           R(0) = 2 + 3 = 5
+                                   R(1) = 2 + 3 + ceil(5/8)*2 = 7
+                                   R(2) = 2 + 3 + ceil(7/8)*2 = 7                      7 <= 10  met
+C (C=4, D=20), higher: A, B        R(0) = 4 + 2 = 6
+                                   R(1) = 6 + ceil(6/8)*2 + ceil(6/10)*2 = 10
+                                   R(2) = 6 + ceil(10/8)*2 + ceil(10/10)*2 = 12
+                                   R(3) = 6 + ceil(12/8)*2 + ceil(12/10)*2 = 14
+                                   R(4) = 6 + ceil(14/8)*2 + ceil(14/10)*2 = 14       14 <= 20  met
+D (C=3, D=40), higher: A, B, C     R(0) = 3
+                                   R(1) = 3 + ceil(3/8)*2 + ceil(3/10)*2 + ceil(3/20)*4 = 11
+                                   R(2) = 3 + ceil(11/8)*2 + ceil(11/10)*2 + ceil(11/20)*4 = 15
+                                   R(3) = 3 + ceil(15/8)*2 + ceil(15/10)*2 + ceil(15/20)*4 = 15
+                                                                                      15 <= 40  met
+\end{verbatim}}
+For C, the 6 is $C + B = 4 + 2$. D is the lowest, so nobody can block it, and its $R$ comes only from the tasks above it.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-rta.png}
+    \caption{The iterations for task B. Under PCP the window stops at 7, with one job of A inside it. Under PIP the larger blocking term pushes the window past 8, where a second job of A is released: 11, beyond the deadline.}
+\end{figure}
+\textbf{The protocol changes the result.} Under PIP, $B_B = 5$: $R^{(0)} = 7$, $R^{(1)} = 2 + 5 + \lceil 7/8 \rceil \cdot 2 = 9$, $R^{(2)} = 2 + 5 + \lceil 9/8 \rceil \cdot 2 = 11$, and $11 > 10$: the analysis \textbf{cannot guarantee} B under PIP, while under PCP it can. The analysis covers the worst case, which a particular run may never reach (in the PIP chart B finished at 9, 7 ticks after its arrival). The tool does all of this:
+\begin{lstlisting}[language=bash]
+    python3 schedsim.py explain examples/w9-rta.txt --protocol pcp
+\end{lstlisting}
+
+\subsection{A real case: Mars Pathfinder, 1997}
+Am I teaching you something purely theoretical? This was a real case, in a small embedded application: the Mars Pathfinder lander reached Mars in 1997, and a few days later it started to reset itself, again and again. The software was organized with three tasks:
+\begin{itemize}
+    \item \textbf{High priority:} the task that managed the shared information bus. It used a \textbf{mutex} to protect it.
+    \item \textbf{Low priority:} a task that collected weather data, and took the same mutex for short moments.
+    \item \textbf{Medium priority:} a long communication task, which did not use that mutex.
+\end{itemize}
+Sometimes the weather task held the mutex exactly when the bus task needed it, and the communication task then preempted the weather task: a low-priority task using the mutex for a short time was stopped by a medium-priority task that was very long, and the mutex stayed locked for long periods. The bus task missed its deadline. This was a \textbf{serious} real-time system: you do all your schedulability analysis, but you also have a \textbf{watchdog} that checks whether a task misses its deadline, because you know that in reality this can happen. In a real-time system, when you miss a deadline you usually need to go back to a \textbf{safe state}, and the common solution is to \textbf{reset} the system: so people on Earth saw the system reset many times.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-pathfinder.png}
+    \caption{A sketch of the Pathfinder bug (the durations are invented). Top: the long communication task preempts the weather task while it holds the mutex, and the bus task misses its deadline. Bottom: with inheritance the weather task runs at the high priority until it gives the mutex back.}
+\end{figure}
+This is exactly our chart of unbounded inversion. Think about the problem it created: you spend many millions to send a small lander to Mars, the communication between Mars and Earth is slow, you have no physical access, and you see a lot of resets coming from it without knowing why. And it was only because of a bad design of the scheduling. The mutex had an option for priority inheritance, and it was \textbf{off}. Engineers reproduced the bug on a copy on Earth, using a trace, and they uploaded the change to Mars: \textbf{one setting}\footnote{In class the professor was not sure that the software could be updated there: it could, and the fix was uploaded.}.
+\paragraph{The lesson.} Real operating systems like FreeRTOS implement protocols to mitigate priority inversion, but \textbf{not every synchronization mechanism implements them}. You protect your shared resources, but with the wrong mechanism: for example, you can choose between a semaphore and a mutex, you choose the semaphore, and a semaphore does not implement priority inheritance. You deploy your software, you send it to the Moon (the next big mission is a space station there), and you may see crazy behaviour. Choose carefully.
+
+\subsection{Try it on paper: draw the schedule}
+\begin{center}
+\small
+\begin{tabular}{l l c c l}
+    \hline
+    \textbf{Task} & \textbf{Priority} & \textbf{Arrives at} & \textbf{C} & \textbf{Critical section} \\
+    \hline
+    A & 3, the highest & 2 & 2 & S, from 0 for 1 \\
+    B & 2 & 3 & 2 & none \\
+    C & 1, the lowest & 0 & 5 & S, from 1 for 3 \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{enumerate}
+    \item Draw the schedule with no protocol. Who delays A, apart from C?
+    \item Draw the schedule under PIP. When does the priority of C change?
+    \item How long is A blocked in each schedule?
+\end{enumerate}
+\needspace{4\baselineskip}
+\textbf{Solution.}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-ex1.png}
+    \caption{The two schedules, slots 0 to 8.}
+\end{figure}
+\begin{enumerate}
+    \item \textbf{B delays A.} A arrives at 2 and blocks on S, which C holds. C runs at 2, then B arrives at 3 and preempts C for 2 slots. A can run only at 6.
+    \item \textbf{At tick 2}, when A blocks on S, C inherits the priority of A. At tick 3 B cannot preempt it. C unlocks at the end of slot 3, and its priority comes back.
+    \item \textbf{4 slots with no protocol} (from 2 to 6), and \textbf{2 slots under PIP} (from 2 to 4). The limit under PIP is the critical section of C.
+\end{enumerate}
+
+\subsection{Try it on paper: blocking times and RTA}
+Rate monotonic, resources S and Q (\texttt{examples/w9-exercise.txt}).
+\begin{center}
+\small
+\begin{tabular}{l c c l}
+    \hline
+    \textbf{Task} & \textbf{C} & \textbf{T} & \textbf{Critical sections} \\
+    \hline
+    A & 2 & 8 & S for 1 \\
+    B & 3 & 12 & Q for 1 \\
+    C & 2 & 24 & S for 2 \\
+    D & 4 & 48 & Q for 2 \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{enumerate}
+    \item What are the ceilings of S and Q?
+    \item Compute $B$ for each task under NPP, HLP, PIP and PCP.
+    \item Compute the response time of B under PCP and under PIP. Is its deadline met?
+\end{enumerate}
+\needspace{4\baselineskip}
+\textbf{Solution.}
+\begin{enumerate}
+    \item Rate monotonic: A, B, C, D from the highest. Ceiling of S: the priority of \textbf{A}. Ceiling of Q: the priority of \textbf{B}.
+    \item The blocking times:
+\begin{center}
+\footnotesize
+\begin{tabular}{c c c c c P{0.5}}
+    \hline
+    \textbf{Task} & \textbf{NPP} & \textbf{HLP} & \textbf{PIP} & \textbf{PCP} & \textbf{Why} \\
+    \hline
+    A & 2 & 2 & 2 & 2 & C on S (2). Under NPP D on Q (2) can block too, and the longest is still 2 \\
+    B & 2 & 2 & 4 & 2 & C on S (2), D on Q (2). PIP: per task $2 + 2 = 4$, per resource $2 + 2 = 4$ \\
+    C & 2 & 2 & 2 & 2 & D on Q (2): the ceiling of Q is above C \\
+    D & 0 & 0 & 0 & 0 & No lower-priority task \\
+    \hline
+\end{tabular}
+\end{center}
+    \item \textbf{PCP:} $R^{(0)} = 3 + 2 = 5$, $R^{(1)} = 3 + 2 + \lceil 5/8 \rceil \cdot 2 = 7$, $R^{(2)} = 7$: the equal values are the fixed point, so $R_B = 7 \le 12$, \textbf{met}. \textbf{PIP:} $R^{(0)} = 3 + 4 = 7$, $R^{(1)} = 3 + 4 + \lceil 7/8 \rceil \cdot 2 = 9$, $R^{(2)} = 3 + 4 + \lceil 9/8 \rceil \cdot 2 = 11$, $R^{(3)} = 3 + 4 + \lceil 11/8 \rceil \cdot 2 = 11$: $R_B = 11 \le 12$, \textbf{met}. PIP gives a longer response because its blocking term is 4 rather than PCP's 2.
+\end{enumerate}
+Check it yourself: \texttt{python3 schedsim.py explain examples/w9-exercise.txt -{}-protocol pip}. The slides leave more exercises to practise the different priority-inversion problems.
+
+\section{Unit 1: summary}
+\begin{itemize}
+    \item A task can be \textbf{blocked} by a task of lower priority, because of a shared resource (\textbf{priority inversion}); it is different from being preempted by a higher one. A short inversion is unavoidable; with no protocol, tasks of medium priority can make it last \textbf{without limit}.
+    \item \textbf{NPP} forbids preemption inside a critical section. \textbf{HLP} raises the priority to the ceiling at the lock. \textbf{PIP} raises it to the priority of the blocked task, when it blocks. \textbf{PCP} adds a test at every lock, and it prevents deadlock and chained blocking.
+    \item Each protocol has a rule for the blocking time $B$: the longest lower-priority section (NPP); the longest one on a resource with a ceiling at least the task's priority (HLP, PCP); the smaller of the per-task and per-resource sums (PIP).
+    \item In the response-time analysis, $R = C + B +$ the interference from higher priorities: the protocol can decide whether a deadline is guaranteed.
+    \item Mars Pathfinder: an unbounded inversion in a real system, fixed by turning on priority inheritance in a mutex.
+\end{itemize}
+
+\section{Unit 2 - Theory predicts, FreeRTOS measures}
+We analysed the problem in theory; now we move, slowly, to practice. But to analyse it in practice we must first solve other problems, because the FreeRTOS setting we have is not good enough for this kind of work: we need to look into the way QEMU emulates our board, change some settings to make it more realistic, and write programs that emulate a set of tasks in a \textbf{deterministic} way. Then priority inversion and its solutions are built on top of that (Unit 3). Commands run in \texttt{freertos-labs/week-09/base/} if you write the code yourself, or in the solution folder if you only want to see it run; file paths are relative to \texttt{week-09/solution/}.
+
+\subsection{Two clocks: your computer, and the board}
+To compare a program with the theory, a task of $C = 2$ must really take 2 ticks. We cannot work with a real board, only with an emulator, and the emulator was perfect so far; now it starts to show some limitations, which we can partly mitigate.
+\begin{itemize}
+    \item \textbf{On the real board} there is only \textbf{one clock}, the clock of the board: ours is a 25 MHz board, so the CPU is clocked at that frequency. The ARM specification says how many clock cycles each instruction takes, and this is where the execution time of your software comes from.
+    \item \textbf{QEMU is not a time-accurate simulator.} There are simulators that are, but they are very complex to use, and for us the emulator is only a way to run our programs. QEMU works with \textbf{two clocks}: the clock of the board it emulates, and the real clock of \textbf{your computer}. It emulates the clock of the board by \textbf{following} the clock of your computer.
+    \item This is why all our programs run very fast: even if the board is set to 25 MHz, QEMU runs the software at the pace of your computer, whose CPU runs at a few GHz. Each of us has a different laptop, with a different clock, so each of us gets a different timing.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-two-clocks.png}
+    \caption{By default a busy loop takes almost no emulated time, and how much depends on your computer and on what else it is doing. With \texttt{-icount} QEMU counts instructions, and the clock moves only with them.}
+\end{figure}
+So far this was not a problem: running faster does not change the \textbf{scheduling sequence}, which depends only on the priorities, so we got the same sequence even if the real execution times were different. Now the tasks have dependencies: to study priority inversion and to control the blocking time of each task, the execution must be closer to the real hardware.
+
+\subsection{Emulated time: \texttt{-icount}}
+Luckily QEMU has an option for this. In every \texttt{Makefile} so far the \texttt{run} rule starts QEMU with several options; from now on it adds three more:
+\begin{lstlisting}[language=bash]
+    qemu-system-arm ... -icount shift=3,align=off,sleep=off
+\end{lstlisting}
+\begin{center}
+\small
+\begin{tabular}{l P{0.72}}
+    \hline
+    \textbf{Option} & \textbf{Meaning} \\
+    \hline
+    \texttt{icount} & QEMU \textbf{counts instructions}, and moves the clock of the emulated system only when they run: the emulated clock is decoupled from the clock of your computer \\
+    \texttt{shift=3} & One instruction lasts $2^3 = 8$ ns of emulated time, so a tick of 10 ms is exactly 1,250,000 instructions \\
+    \texttt{align=off} & QEMU does not slow down to follow the clock of your computer \\
+    \texttt{sleep=off} & When every task sleeps, the clock jumps straight to the next event \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{itemize}
+    \item Counting instructions is not enough: we must also say how long each one takes, or it would be as if every instruction took one time unit. That is \texttt{shift}: a strange way to define it, because the time is given as a power of two (``why, I have no idea''), but this is how QEMU accepts it\footnote{8 ns per instruction is 125 million instructions per second: five times a 25 MHz Cortex-M3 at one instruction per cycle (40 ns). So \texttt{shift=3} does not reproduce the speed of the board; it fixes the \textbf{same cost} for every instruction, which is what makes a run repeatable.}. With 8 ns per instruction and the 10 ms system tick we always use, every tick can execute $10\ \mathrm{ms} / 8\ \mathrm{ns} = 1{,}250{,}000$ instructions. This is a hard constraint on how time is emulated: without it, how long an instruction takes in emulated time depends on the speed of your computer.
+    \item When we emulate, we do not care that what appears on screen comes at the right speed; we care that the emulation follows emulated time strictly. When nothing runs, there is nothing to emulate: with \texttt{sleep=off} the clock jumps straight to the next timer event\footnote{In class the explanation went the other way: QEMU \emph{can} skip the idle cycles, ``we keep it off, so we really try to go equal to the real hardware''. The slides and the notes say that \texttt{sleep=off} is the jump, and the QEMU source agrees: in ``no sleep'' icount mode the virtual CPU never sleeps, and the virtual clock is advanced at once to the next timer deadline, ``useful when we want a deterministic execution time, isolated from host latencies''. The program sees the same emulated time either way: an idle tick still counts as a tick. What changes is only how long you wait for it on the wall.}.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-icount-time.png}
+    \caption{Emulated time. Left: without \texttt{-icount} it is the time of your computer, so a loop of a million instructions takes a sliver of a tick. Right: with \texttt{-icount} it is the number of instructions times 8 ns, and when every task sleeps it jumps to the next timer event.}
+\end{figure}
+\paragraph{The result.} Run the same program millions of times: it always generates the \textbf{same trace}, on every computer. With what we had before, the trace could differ between two machines, and even between two runs on the same machine, depending on its load (QEMU itself can be preempted by other programs). It also runs fast: a schedule of 12 ticks, 120 ms of emulated time, takes less than that on the wall.
+
+\paragraph{Is this enough? No.} There is a strong assumption: every instruction runs in the same amount of time. In reality many things in the CPU change the execution time slightly. In our CPU most instructions take one clock cycle if the pipeline is full, so one cycle per instruction is a good estimate; but some instructions take more cycles because they cannot be optimised in the pipeline, a pipeline stall loses a few cycles, and a memory access takes a different time if the data is in cache or not. The emulator models none of this: no caches, no memory wait states, no bus contention. \textbf{Emulated time is repeatable, not realistic.}
+\begin{itemize}
+    \item Many companies use emulators in the first part of development, because it is much easier: when the software crashes, you stop QEMU and run it again.
+    \item But before sending your software to Mars or to the Moon there is another step: you put it on the real hardware and you measure. ``Trust me, most of the time things don't work'': the professor has never seen a real project developed on QEMU run at the first shot on the board.
+    \item Some board makers provide time-accurate emulators: the gap between emulation and hardware is smaller, so there are fewer problems when you move to the hardware, but there is always a gap.
+\end{itemize}
+
+\subsection{Busy work that really needs the CPU}
+We want tasks with different priorities that really perform computation for a given number of ticks. Not with programs that do real operations, but with a kind of \textbf{busy waiting} that is real: if an exercise says that a task runs for three time units, the program runs for three ticks of CPU. Last week \texttt{busy\_work} watched the tick counter: that measures time on the wall. If the task is preempted or blocked, the time passes but the task does not work, and when it comes back it finds its time already gone.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-work-ticks.png}
+    \caption{A job of $C = 2$, preempted for one tick. Watching the tick counter, it ``works'' while it does not run, and ends after one tick of CPU. Counting its own loop, it stops while it does not run, and needs two ticks of CPU.}
+\end{figure}
+This week a job of $C = 2$ must need 2 ticks \textbf{of CPU}. \texttt{work\_ticks( n )}, in \texttt{apps/common/work.c}, is given:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+#define TURNS_PER_TICK 178600UL
+
+void work_ticks( unsigned n )
+{
+    for( unsigned tick = 0; tick < n; tick++ )
+    {
+        for( volatile unsigned long i = 0; i < TURNS_PER_TICK; i++ )
+        {
+        }
+    }
+}
+\end{lstlisting}
+\begin{itemize}
+    \item The outer loop counts the ticks; the inner loop must run instructions that cover exactly one tick. It is a \textbf{counted loop}: when the task is preempted, the loop stops too, and goes on later.
+    \item Now that every instruction has a fixed time, we can do the math. The loop is code, so compile it and count how many instructions each turn executes: looking at the assembly of the binary, \textbf{7 instructions} per turn. Each is 8 ns, a tick is 10 ms, so a tick is about $1{,}250{,}000 / 7 \approx 178{,}571$ turns\footnote{In class the number came out as ``1,078,000''; the arithmetic gives 178,571.}.
+    \item It is not perfect, because there are \textbf{interrupts} in between: one tick of work always contains a tick interrupt, which steals a few instructions. Measured, the right number is slightly lower: 178,561 turns, including the tick interrupt.
+    \item The value used, 178,600, is a little \textbf{more}, on purpose: a job should end \textbf{just after} its tick, not just before it. In tests, \texttt{work\_ticks( 8 )} lasted 8.002 ticks.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-turns.png}
+    \caption{The calibration of \texttt{work\_ticks}, step by step.}
+\end{figure}
+It is an abstraction: we assume that all instructions take the same time, and the number of turns is rounded. What we get: if a task is set to run for 100 ticks, it does not matter whether it is interrupted, its total running time is more or less 100 ticks. A slack of one tick more or less can happen, because on top of the tasks there is an operating system running, and the theory assumes that the operating system uses no time. So a difference of one tick between theory and practice is normal, in QEMU and on the real hardware.
+
+\paragraph{The number is valid only with this \texttt{-icount} setting and with \texttt{-O0}.} With another setting or another compiler flag you would have to measure it again. (``Who knows what \texttt{-O0} does?'') It removes the optimizations: if we let the compiler optimise, it would probably remove this loop, maybe the whole function, because it does nothing useful. The variable is \texttt{volatile}, which asks the compiler not to optimise it, so with \texttt{-O3} the loop would probably stay; but the 7 instructions per turn measured here could change.
+
+\paragraph{The 10 million euros question.} (``This is a class not oriented to the exam, but to the problems of real life in embedded design.'') You run a start-up, and the European Space Agency pays you 10 million euros for the software of the next mission to the Moon; if you fail, you give the money back. This is your development environment: are you happy? One problem we already know: every instruction has a fixed time. The other one is more serious, and it is in the last paragraph:
+\begin{itemize}
+    \item To make the emulation predictable we \textbf{disabled all the optimizations}: from now on we run code that is not optimised. Are we going to deploy code that is not optimised, or switch to \texttt{-O3} on the real hardware, where things can be completely different?
+    \item Unoptimised code should be bigger and slower, so if every requirement holds with \texttt{-O0}, it should still hold with optimization. But if it runs this way and the board turns out to be too slow, will you buy a new board to deploy unoptimised code? No: you switch to \texttt{-O3}, and then you cannot emulate the behaviour any more: you need the real hardware.
+    \item Where is a function like this used in real life? When you design a system you start by \textbf{prototyping} all the tasks, before you have their code, which comes from other developers: you may prototype everything with this kind of function. And when you switch the compiler to \texttt{-O0}, you switch it not only for this function, but for everything compiled with the same flags.
+    \item If you only want to pass the exam, forget all this. But at work, as an employee or in your own company, a decision like this can destroy a project. Even more if you \textbf{delegate work to AI}: you tell your agent that you want the code to be predictable, and the agent, ``sometimes blind'', disables the optimizations; maybe you wanted predictability with full optimization. You must be able to recognize these small details.
+\end{itemize}
+To sum up: \texttt{-icount} makes QEMU predictable, and \texttt{work\_ticks} makes the workload as similar as possible to real hardware.
+
+\subsection{FreeRTOS basics this week}
+Between this lecture and the next one we build real periodic tasks, with a period and a deadline, that report when they miss the deadline; then shared resources, priority inversion and its fixes; then two programs that show task notifications and events. The API of the week:
+\begin{itemize}
+    \item \textbf{Periodic task with a check}: \texttt{if( xTaskDelayUntil( \&last, T ) == pdFALSE ) \{ the deadline was missed \}}.
+    \item \textbf{Priorities}: \texttt{uxTaskPriorityGet( NULL )} reads, \texttt{vTaskPrioritySet( NULL, p )} changes.
+    \item \textbf{Mutex with inheritance}: \texttt{xSemaphoreCreateMutex()}; a binary semaphore has no inheritance.
+    \item \textbf{Task notifications}: \texttt{xTaskNotifyGive( task )}, \texttt{ulTaskNotifyTake( clear, timeout )}.
+    \item \textbf{Event groups}: \texttt{xEventGroupCreate()}, \texttt{xEventGroupSetBits( group, bits )}, \texttt{xEventGroupWaitBits( group, bits, clear, all, timeout )}, from \texttt{"event\_groups.h"}.
+    \item \textbf{Course helpers}: \texttt{work\_ticks( n )} only emulates a workload; \texttt{report\_miss( name, deadline )} records a deadline miss; \texttt{trace\_dump()} prints the trace, to analyse the timing precisely.
+    \item \textbf{New settings in \texttt{FreeRTOSConfig.h}}: \texttt{INCLUDE\_uxTaskPriorityGet}, \texttt{INCLUDE\_vTaskPrioritySet}. \textbf{New in the \texttt{Makefile}}: \texttt{ICOUNT} for emulated time; \texttt{event\_groups.c} of the kernel is compiled.
+\end{itemize}
+\paragraph{Why read and change priorities?} (``Where were you sleeping in the first hour?'') Most of the protocols of Unit 1 work by changing the priority of the task that locks a shared resource, and then \textbf{restoring} it. So we must be able to read and save the current priority, change it, and put it back.
+\paragraph{Why a flag to enable them?} By default FreeRTOS does not let you play with priorities. (A question to the class: why did the designers put all these flags, instead of making every function always available?) Code size is one reason. But changing a priority is easy, it is just a number in the task control block, so think about the real one: ``Who is the worst enemy of a program? The programmer.'' Programmers make mistakes. The philosophy of FreeRTOS is that by default you get only the \textbf{minimum set} of functions, and a small kernel; if you need something more, you enable it. When a flag is set, more code comes into the kernel, the image grows, and you get more functions; but more powerful functions also mean more ways to create problems. If you do not enable them, you cannot mess with priorities\footnote{A student answered that a low-priority task could take all the CPU. ``Not completely wrong'', but not the real reason: that can happen with normal priorities too.}.
+
+\subsection{The week-09 folder}
+Four programs, one file each; \texttt{week-09/base/} builds and boots, each program prints its banner, and the task bodies are still empty: you fill them in, each at a marker comment. The build, the configuration, the board support, the trace module and \texttt{work\_ticks} are ready; the task descriptions, the reporter tasks and \texttt{main} are given. \texttt{week-09/solution/} is the finished code, with line-by-line comments.
+{\verbatimscriptsize
+\begin{verbatim}
+apps/rm.c           three periodic tasks with rate-monotonic priorities
+apps/inversion.c    three tasks and one shared resource
+apps/notify.c       a task notification
+apps/events.c       an event group
+apps/common/work.c  given: work_ticks
+bsp/trace.c         given: the trace, and now report_miss
+\end{verbatim}}
+\begin{lstlisting}[language=bash]
+    cd week-09/base
+    make APP=rm run                   # build and run one program
+    make APP=rm DEMO=overload run     # build it with one variant
+    make APP=rm ICOUNT= run           # run it with no emulated time
+\end{lstlisting}
+You choose the program with \texttt{APP} and a variant with \texttt{DEMO}: the valid \texttt{DEMO} words are \texttt{overload}, \texttt{mutex} and \texttt{hlp}. Quit QEMU with \texttt{Ctrl-C}: the programs never exit by themselves. In class the professor first made a \textbf{copy} of the base, so as not to change the repository: do the same.
+
+\subsection{Try it: three periodic tasks}
+\textbf{Requirement}: the task set of week 6 runs under FreeRTOS, with rate-monotonic priorities (the shorter the period, the higher the priority). All the tasks are released at tick 0.
+\begin{center}
+\small
+\begin{tabular}{c c c c}
+    \hline
+    \textbf{Task} & \textbf{C} & \textbf{T} & \textbf{Priority} \\
+    \hline
+    A & 1 & 4 & 3 \\
+    B & 2 & 6 & 2 \\
+    C & 3 & 12 & 1 \\
+    \hline
+\end{tabular}
+\end{center}
+\paragraph{What \texttt{apps/rm.c} already has.} Last week there was no time to go through a whole task file in detail, so the professor walked through this one.
+\begin{itemize}
+    \item Every FreeRTOS application includes \texttt{FreeRTOS.h}; then \texttt{task.h}, for the task definitions, and the include files of the course helpers.
+    \item A \textbf{define block}: the duration of C is a parameter, \texttt{3} normally and \texttt{6} when the program is compiled with \texttt{DEMO=overload}, which breaks the schedule (a deadline miss on purpose). Another define is the number of ticks the whole program runs before the report: 12, one major frame (the overload variant runs 24).
+    \item \texttt{periodic\_t}: not strictly required, it only organises the code. Every task is a periodic task that runs some busy work, so the information each task needs (its \textbf{name}, its execution time \textbf{c}, its period \textbf{t}) goes in a structure, and three structures describe A, B and C: durations 1, 2 and the define, periods 4, 6 and 12. A task function can receive an \textbf{argument}, so the structure is passed as the argument, and \textbf{one} task function behaves differently depending on the task.
+\end{itemize}
+\paragraph{How do you use a task parameter?} It is a \texttt{void *}: the first operation is usually to \textbf{cast} it back to the original type, and save it in a variable:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+static void vPeriodic( void * pvParameters )
+{
+    periodic_t * me = ( periodic_t * ) pvParameters;   /* back to the real type */
+    ...
+}
+\end{lstlisting}
+\begin{itemize}
+    \item \emph{Why not declare the parameter as \texttt{periodic\_t *} directly?} The prototype is fixed by FreeRTOS: a task function returns \texttt{void} and accepts one parameter, a \texttt{void *}. Change it and the project does not build.
+    \item \emph{Is there a difference between a \texttt{void *} and a \texttt{periodic\_t *}?} At machine level, \textbf{none}: a pointer is an address. C gives pointers a type so that the compiler can do some checks. FreeRTOS uses \texttt{void *} to be generic, because it does not know what data you want to pass: whatever pointer you pass, the compiler accepts it.
+    \item \emph{So why cast?} A practical problem: the notation to access the fields of a structure, \texttt{pointer->field}, only works with a pointer of that type. Without the cast, the only way would be to know the order and the size of the fields and do pointer arithmetic, ``which is crazy'': the code becomes unreadable. So: cast to \texttt{void *} to pass it, cast back to use it.
+\end{itemize}
+\paragraph{The period: two delay functions, only one is right.} A periodic task is an infinite loop (a \texttt{for( ;; )} or a \texttt{while( 1 )}, it does not matter: it must never end). FreeRTOS has two delay functions, and this is ``where most of you will make a mistake at the exam'':
+\begin{itemize}
+    \item \texttt{vTaskDelay( n )} delays the task for \textbf{n ticks from now}. Put \texttt{vTaskDelay( me->t )} after the work, and the period is wrong: the code of the task takes time. To get the right period you would have to measure how long the code took and wait only for the difference, and \texttt{vTaskDelay} cannot do that. It is wrong at the exam, and in reality the timing of your software becomes completely different.
+    \item FreeRTOS is used in real-time systems, which work with periodic tasks, so its designers wrote a different delay function, with \textbf{two} parameters: \texttt{xTaskDelayUntil( \&last, T )}. The first is a variable that holds the \textbf{last wake time}; the second is the total time to wait, the period. Internally it does the difference. Example: period 30, last wake at 0, the work ends at 15: 15 ticks are used, so it waits for another 15. After waiting it \textbf{updates} \texttt{last} to 30: the next call knows that the previous activation was at 30, and that exactly 30 ticks passed since 0.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-delay-until.png}
+    \caption{The same task with $T = 6$. With \texttt{vTaskDelay} every job starts 6 ticks after the \emph{end} of the previous one, so the releases drift (0, 8, 17, \dots). With \texttt{xTaskDelayUntil} they stay at multiples of the period, even when a job is longer.}
+\end{figure}
+So \texttt{vPeriodic} in \texttt{apps/rm.c} becomes:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+TickType_t last = 0;
+
+for( ;; )
+{
+    work_ticks( me->c );               /* the emulated workload: C ticks of CPU */
+    xTaskDelayUntil( &last, me->t );   /* sleep until the next release */
+}
+\end{lstlisting}
+\texttt{last} is the release of the current job; all tasks start at 0, so the first one is at tick 0. \texttt{xTaskDelayUntil} sleeps until the next release, and moves \texttt{last} forward by one period. The professor first wrote \texttt{vTaskDelayUntil}, and a student corrected him: the function is \texttt{x}TaskDelayUntil, because it \textbf{returns a value}\footnote{\texttt{vTaskDelayUntil} still exists in recent kernels, as a macro that calls \texttt{xTaskDelayUntil} and throws its result away: it works, but it cannot see a missed deadline.} (it is used later in this unit).
+
+\paragraph{Creating the tasks.} \texttt{xTaskCreate( vPeriodic, "A", stack size, ( void * ) \&a, 3, NULL )}: the function the task runs (here the same one for all three tasks, parametrised), the task name, the size of its stack, the \textbf{argument} (again: the structure, cast to \texttt{void *}), the \textbf{priority} (3, 2 and 1), and a last parameter that we never use here.
+
+\paragraph{The reporter.} The example has one more task, \textbf{R}, with a high priority (4), to report deadline misses. When a deadline is missed we could print a message, but printing is really slow, and it would screw everything up. So a miss is only \textbf{saved}; R waits a long time, \texttt{RUN\_TICKS}, set to the major period of the task set (so all the tasks run at least once: after a major frame the whole schedule repeats; two frames in the overload variant), and then calls \texttt{trace\_dump}, which prints everything that happened.
+
+\paragraph{Run it.} \texttt{make APP=rm run | tee out.txt}, stop QEMU with \texttt{Ctrl-C} after \texttt{TRACE END}, then\\ \texttt{python3 ../../../course-material/tools/schedsim/schedsim.py trace out.txt}. (``And of course there are errors at line 40'': in class the first build failed, on something forgotten.)
+\par\noindent\begin{minipage}[t]{0.3\textwidth}
+{\verbatimscriptsize
+\begin{verbatim}
+rm: A(1,4) B(2,6) C(3,12)
+TRACE BEGIN
+T 0 idle R
+T 0 R A
+T 1 A B
+T 3 B C
+T 4 C A
+T 5 A C
+T 6 C B
+T 8 B A
+T 9 A B
+T 9 B C
+T 10 C idle
+T 12 idle R
+TRACE END 12
+\end{verbatim}}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.66\textwidth}
+\begin{itemize}
+    \item \textbf{T 0 idle R}: why is R the first task to run? It has the highest priority, 4.
+    \item \textbf{T 0 R A}, still at 0: the first operation of R is to wait, and a waiting task uses no CPU. As soon as R runs it blocks itself, and FreeRTOS, very efficiently, sees at the same moment that another task can run, and switches. There is a tiny slot for the context switch, but it all happens within the same tick, so A still runs at 0.
+    \item \textbf{T 1 A B}: A takes one tick, so at 1 it is complete, and B runs because it is now the highest.
+    \item \textbf{T 3 B C}: B takes two ticks, so at 3 another switch, to C.
+    \item \textbf{T 4 C A}: A has a period of 4, so it is ready again. C needs 3 ticks and has had only one, but A has a higher priority: preemption. A runs its one tick, and \textbf{T 5 A C} shows C resuming.
+    \item \textbf{T 10 C idle}: the jobs finish; \textbf{T 12 idle R} starts the next releases, and R prints.
+\end{itemize}
+\end{minipage}
+
+\subsection{Try it: read the trace and the chart}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-rm-trace.png}
+    \caption{The trace on the timeline. Arrows are the releases. There is no mutex blocking in this example: a task is running, preempted or sleeping.}
+\end{figure}
+\paragraph{Two switches at tick 9.} \texttt{work\_ticks} is calibrated a little long, so every job ends just \emph{after} its last tick. B's second job ran at 6 and 7 and still had a tiny tail at 8, exactly when A was released: A preempts B (\texttt{T 8 B A}). At 9 A is done, B finishes its tail in a few microseconds (\texttt{T 9 A B}), and C runs (\texttt{T 9 B C}). The tail is far less than a tick, so the chart gives tick 8 to A and tick 9 to C.
+
+\paragraph{The chart.} The tool compresses the trace into one character per tick:
+\par\noindent\begin{minipage}[t]{0.3\textwidth}
+{\verbatimscriptsize
+\begin{verbatim}
+time   0    5    10
+       |....|....|..
+A      #...#...#...
+B      .##...##....
+C      ...#.#...#..
+CPU    ABBCACBBAC..
+schedule=ABBCACBBAC..
+\end{verbatim}}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.66\textwidth}
+\begin{itemize}
+    \item Each character in the CPU row is the task that owns \textbf{one complete tick}.
+    \item The letters \texttt{ABBCACBBAC} are the same decisions seen in the trace; the two dots are idle ticks before the next release at tick 12.
+    \item The chart is not a different result: it is the trace compressed into one character per tick.
+\end{itemize}
+\end{minipage}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-three-charts.png}
+    \caption{Paper, tool and FreeRTOS agree, because they use the same releases, execution times, periods and priorities, and because the trace counts whole ticks.}
+\end{figure}
+The same task set in the scheduling tool, \texttt{python3 schedsim.py run examples/w9-rm.txt}, prints \texttt{schedule=ABBCACBBAC..}: \textbf{the two schedules are identical}. Run the FreeRTOS program again, and with instruction-counting time every line of the output is the same. Paper assigns releases, execution times and priorities; \texttt{schedsim} predicts the discrete schedule; FreeRTOS \textbf{measures} the implementation, including task switches and kernel work. What the chart does not show: the kernel runs too. The tick interrupt and every context switch take instructions, charged to the running task as a tiny part of its slot.
+
+``It looks like a very simple example, but arriving here is not that simple'': for the professor, several weeks of putting everything together. Now we have a setup of QEMU, a setup of FreeRTOS, and a way to write programs that take a set of tasks with priorities, periods and execution times. You do the exercise on paper, as in week 6, and get a Gantt chart; you run it with the Python tool and get the same chart; you implement it in a real operating system, trace what happens, and get the same chart. This is the starting point: now we can really emulate periodic tasks.
+
+\subsection{Try it: the same program, no emulated time}
+\textbf{Requirement}: see what \texttt{-icount} gives us. \texttt{ICOUNT=} with nothing after it removes the option:
+\begin{lstlisting}[language=bash]
+    make APP=rm ICOUNT= run | tee out.txt
+    python3 ../../../course-material/tools/schedsim/schedsim.py trace out.txt
+\end{lstlisting}
+Every job now finishes inside its first tick, because your computer runs the 178,600 turns of the loop in far less than 10 ms of its time: \texttt{schedule=............}. With a loop about 11 times longer, so that jobs last a visible time, six runs of one build gave four different schedules:
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-no-icount.png}
+    \caption{The same build, with and without emulated time. Your results without \texttt{-icount} will be different again, and that is the point.}
+\end{figure}
+Clock model $\rightarrow$ job duration $\rightarrow$ schedule: without \texttt{-icount} the host controls all three; with it, 8 ns per instruction makes the ownership of every tick repeat. \textbf{Without \texttt{-icount}, a trace tells you about your computer. With it, a trace tells you about your program.}
+
+\subsection{Try it: find a missed deadline}
+This is the dream; in practice there can be problems, and if the schedulability analysis is not done well, deadlines are missed. \textbf{Requirement}: when a job finishes after its deadline, the program reports it. Here the deadline is the next release.
+
+\paragraph{The return value of \texttt{xTaskDelayUntil}.} It is \texttt{pdFALSE} when the time to wait until is \textbf{already past}. Again period 30, previous activation at 0: if you call it when the current tick is 40, you are already over, and there is nothing to wait for. In reality you can do nothing about it: you are late, and the function cannot fix that. What you do, in a real situation, is call a function to \textbf{handle} it: it is a kind of exception, a really serious problem. In \texttt{vPeriodic} the call becomes:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+if( xTaskDelayUntil( &last, me->t ) == pdFALSE )
+{
+    report_miss( me->name, ( uint32_t ) last );
+}
+\end{lstlisting}
+It is still the same infinite loop, still emulating a workload, still calling \texttt{xTaskDelayUntil}; but if the task runs late, the call returns \texttt{pdFALSE} and the miss is reported. After the call, \texttt{last} is the next release, which is the \textbf{deadline of the job that has just ended}.
+
+\paragraph{\texttt{report\_miss}, in \texttt{bsp/trace.c}, is given.} A very simple function: an array that can hold deadline-miss events, and every call records one, with the \textbf{task name} and the \textbf{current tick}. It only stores the miss; \texttt{trace\_dump} prints it later, when the reporter runs at the end of the frame: printing now would change the timing we measure.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-report-flow.png}
+    \caption{The path of a missed deadline, from the late task to the screen.}
+\end{figure}
+``This is not a toy implementation'': it is how things are usually done in reality. Events are logged in data structures, and dedicated tasks handle them; when those tasks run depends on the policy you have to handle events.
+
+\paragraph{Run it.} \texttt{DEMO=overload} gives task C 6 ticks instead of 3: A takes 3 ticks and B 4 in the 12 ticks of the period, and only 5 are left for C. It breaks the schedule.
+\begin{lstlisting}[language=bash]
+    make APP=rm DEMO=overload run | tee out.txt
+    python3 ../../../course-material/tools/schedsim/schedsim.py trace out.txt
+\end{lstlisting}
+{\verbatimscriptsize
+\begin{verbatim}
+rm: DEMO=overload, A(1,4) B(2,6) C(6,12)
+MISS C deadline 12, finished at tick 17
+TRACE BEGIN
+...
+T 15 B C
+T 16 C A
+T 17 A C
+...
+TRACE END 24
+\end{verbatim}}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u2-overload.png}
+    \caption{The overloaded task set: \texttt{schedule=ABBCACBBACCCABBCACBBACCC}. C's first job gets its sixth tick only at 15, three ticks after its deadline.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{Start with the report.} C's first job is released at 0, so its deadline is tick 12. C needs 6 ticks of CPU, but the report says that it finished after 12. This line tells us \emph{what} happened; the chart and the trace show \emph{why}.
+    \item \textbf{Locate C's work.} Before tick 12 C runs at 3, 5, 9, 10 and 11: only 5 ticks\footnote{In class the count on the trace gave ``only three, we still need three''. The switch lines to C before 12 are three (at 3, 5 and 9), but from 9 C runs three ticks in a row: 5 ticks in all, as the chart shows. Either way C cannot reach 6 before 12.}. A and B use the other 7 ticks of the first period. C needs a sixth tick, and the first one free is tick 15.
+    \item \textbf{Follow the trace.} \texttt{T 15 B C}: C finally gets its sixth tick. \texttt{T 16 C A}: A, of higher priority, is released and preempts C. \texttt{T 17 A C}: A finishes, C resumes and completes its small remaining tail. C was already late at 12; A then delays its final completion once more.
+    \item \textbf{Why 16 and 17?} The tool says \texttt{first\_miss=C@12}, with an ideal finish at 16: it models C as exactly 6 ticks. \texttt{work\_ticks( 6 )} is calibrated slightly longer than 6 ticks, so a tail is left after tick 16; A preempts C at 16, and C finishes the tail at 17. These are not conflicting results: the tool gives the ideal whole-tick result, FreeRTOS measures the actual loop.
+\end{itemize}
+The deadline miss was found from a report and a trace, \textbf{without a debugger}. We added nothing new, but we built a skeleton: a realistic set of periodic tasks that run according to the theory, can detect problems, and print them, so now theory and real programs match one to one. This is how you start prototyping an embedded system in reality: you have the task set, you allocate the worst-case execution times, you implement it (after running the theory first) and you see whether it creates problems. The next step is to remove \texttt{work\_ticks} and put the real code: with real code the execution time is not fixed, because it changes slightly with the input, and you find out whether your estimate of the worst-case execution time was right.
+
+\section{Unit 2: summary}
+\begin{itemize}
+    \item QEMU follows the clock of your computer: by default a busy loop takes almost no emulated time, and the trace depends on the host. With \texttt{-icount shift=3,align=off,sleep=off} one instruction takes 8 ns of emulated time, a tick is 1,250,000 instructions, and a trace is \textbf{repeatable}. It does not model caches, wait states or bus contention: repeatable, not realistic. On real hardware you still measure.
+    \item \texttt{work\_ticks} is a counted loop, so it needs CPU and stops when the task is preempted. It is calibrated (178,600 turns per tick) only for this setting and \texttt{-O0}, and disabling optimizations is a real design decision, not a detail.
+    \item A periodic task uses \texttt{xTaskDelayUntil( \&last, T )}, never \texttt{vTaskDelay( T )}. The periodic task set of week 6 gave under FreeRTOS the same schedule as paper and tool.
+    \item \texttt{xTaskDelayUntil} returns \texttt{pdFALSE} when a job has missed its deadline; \texttt{report\_miss} records it, a reporter prints it later, and the trace shows why.
+\end{itemize}
+
+\section{Unit 3 - Inversion in FreeRTOS}
+The protocols of Unit 1 are a general description of how inversion should be handled; how you do it in a real kernel is another story. In FreeRTOS we already have semaphores and mutexes; to implement a protocol we must find a way to \textbf{move priorities}.
+
+\subsection{Try it: three tasks and one resource}
+\textbf{Requirement}: L holds the resource for 4 ticks. H arrives at tick 1 and needs it for 2 ticks. M arrives at tick 2, and works for 6 ticks without it. A \textbf{binary semaphore} protects the resource.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-inversion-binary.png}
+    \caption{A binary semaphore: M runs for 6 ticks while H is blocked. The lower strip is the priority of L: it never changes.}
+\end{figure}
+A binary semaphore starts empty, so \texttt{main} gives it once, to make the resource free:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+xLock = xSemaphoreCreateBinary();
+xSemaphoreGive( xLock );
+\end{lstlisting}
+\texttt{lock\_resource} and \texttt{unlock\_resource} in \texttt{apps/inversion.c} are given: for now, they are a take and a give. \texttt{vLow} also prints its own priority, just before it unlocks:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+lock_resource();
+work_ticks( 4 );
+console_print( "L: priority %lu while it holds the resource\n",
+               ( unsigned long ) uxTaskPriorityGet( NULL ) );
+unlock_resource( PRIO_L );
+\end{lstlisting}
+H and M wait for their arrival time, do their work, and stop:
+\par\noindent\begin{minipage}[t]{0.48\textwidth}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+/* vHigh */
+vTaskDelay( 1 );
+lock_resource();
+work_ticks( 2 );
+unlock_resource( PRIO_H );
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+/* vMedium */
+vTaskDelay( 2 );
+work_ticks( 6 );
+\end{lstlisting}
+\end{minipage}
+The \texttt{vTaskSuspend( NULL )} at the end of each task is given: these tasks run once. Run it with \texttt{make APP=inversion run | tee out.txt}, then the \texttt{schedsim} trace as before:
+{\verbatimscriptsize
+\begin{verbatim}
+inversion: a binary semaphore, no protocol
+L: priority 1 while it holds the resource
+...
+schedule=LLMMMMMMLLHH..
+\end{verbatim}}
+Read the result as a causal chain: L takes the semaphore at 0; H blocks at 1; M preempts L, still at priority 1, at 2, although M does not use the resource; and H runs only after L releases at 10. \textbf{H, the most urgent task, runs last}, after M: this is the unbounded inversion of Unit 1, and of Mars Pathfinder. The tool agrees: \texttt{python3 schedsim.py run examples/w9-inversion.txt -{}-protocol none} gives the same schedule.
+
+\paragraph{Does FreeRTOS apply inheritance to a semaphore?} (Prof.\ Savino's first question.) If you use a semaphore in the common way: \textbf{no}, ``that's a funny story''. FreeRTOS semaphores do not apply any priority change, unless you do it on purpose by wrapping code around them. That is why the task code does not call the semaphore primitives directly to enter and leave the critical section, but two functions, \texttt{lock\_resource} and \texttt{unlock\_resource}: a protocol on top of semaphores needs some extra work. Two more details are already visible in this code:
+\begin{itemize}
+    \item \textbf{The lock is not linked to the resource.} As you probably remember from operating systems, in most APIs (``90\%'') the semaphore or the mutex is not tied to the resource it protects: that is the programmer's job. You can write wrappers that do both at once, but usually the resource, the code on it, and the locking facility are separate things.
+    \item \textbf{The unlock passes something}: \texttt{PRIO\_L}. Even without knowing the number behind it, the name says that it is a priority, the low one. The hardest part of these protocols is adjusting the priority of a task: every task has its own priority, assigned when it is created, and a protocol means that this priority changes for a while. In FreeRTOS this does not happen by magic for a semaphore: raising can be done inside the lock, but \textbf{resetting} the priority when the lock is no longer needed is something you must program\footnote{In class: the task control block has no space to store two priorities at the same time, the old one and the new one. Not exactly: with mutexes enabled \texttt{TCB\_t} has two fields, \texttt{uxPriority} and \texttt{uxBasePriority}, used by the inheritance of mutexes (see the optional kernel section). But \texttt{vTaskPrioritySet} changes the \textbf{base} priority too, so after a raise done by hand nothing in the kernel remembers the old value: the code must restore it itself, with a constant (\texttt{PRIO\_L}, as here) or with a value saved from \texttt{uxTaskPriorityGet( NULL )} before the raise.}.
+\end{itemize}
+\paragraph{The defines.} ``I bet half of the room will do it in a slightly different way.'' The priorities are defines, \texttt{PRIO\_L}, \texttt{PRIO\_M}, \texttt{PRIO\_H}: the code is easier to read and to understand, and if you need to move the priorities you change one define. The ceiling is a define too, but not a number: it is defined as the \textbf{highest priority} define, \texttt{PRIO\_H}. If the ceiling were a literal 3 and you moved the priorities, you would have to remember to fix it as well. Very basic programming, and also useful at the exam: this way you do not mess up easily. The semaphore handle is not only \texttt{static} but also \textbf{global}, as in week 8.
+
+\subsection{Try it: a mutex removes the inversion}
+\textbf{Requirement}: with \texttt{DEMO=mutex}, the resource is protected by a mutex. The tasks do not change. In \texttt{main}, where \texttt{xLock} is created:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+#ifdef DEMO_MUTEX
+xLock = xSemaphoreCreateMutex();
+#else
+xLock = xSemaphoreCreateBinary();
+xSemaphoreGive( xLock );
+#endif
+\end{lstlisting}
+(``Is there a difference between a mutex and a binary semaphore?'') Yes: a binary semaphore can be unlocked by \textbf{any} task, a mutex has an \textbf{owner}. Since a mutex knows its owner, FreeRTOS can do the inheritance itself: you do not take care of it at all, and everything happens ``almost automatically, almost''.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-inversion-mutex.png}
+    \caption{A mutex: L inherits the priority of H, and M must wait.}
+\end{figure}
+{\verbatimscriptsize
+\begin{verbatim}
+inversion: DEMO=mutex, the holder inherits the priority
+L: priority 3 while it holds the resource
+...
+schedule=LLLLHHMMMMMM..
+\end{verbatim}}
+H blocks at 1, so L inherits priority 3, and M cannot preempt it at 2. L finishes, gives the mutex, and H runs before M. The printed \texttt{priority 3} \textbf{proves} the inheritance; \texttt{LLLLHHMMMMMM..} shows its consequence, and matches \texttt{-{}-protocol pip} in the tool.
+
+\subsection{Try it: the ceiling, by hand}
+\textbf{Requirement}: with \texttt{DEMO=hlp}, a task goes up to the ceiling of the resource before it locks. FreeRTOS has no ceiling protocol, so we do it ourselves. Given in \texttt{apps/inversion.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+static void lock_resource( void )
+{
+#ifdef DEMO_HLP
+    vTaskPrioritySet( NULL, CEILING );
+#endif
+    xSemaphoreTake( xLock, portMAX_DELAY );
+}
+\end{lstlisting}
+\texttt{unlock\_resource} gives the lock, and then goes back to the priority of the task (the one it receives). Here the lock is still the binary semaphore: only the priorities change.
+{\verbatimscriptsize
+\begin{verbatim}
+...
+L: priority 3 while it holds the resource
+...
+schedule=LLLLHHMMMMMM..
+\end{verbatim}}
+The printed priority 3 and \texttt{LLLLHHMMMMMM..} match the mutex result and \texttt{-{}-protocol hlp}. The schedule is equal \textbf{because of this task set} (Unit 1 showed that in general they differ); the priority change is not: HLP raises L from 1 to the ceiling 3 at tick 0, before H waits; a mutex raises it only when H blocks, at tick 1.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-hlp-vs-mutex.png}
+    \caption{Same schedule, same printed priority, different moment: the raise of HLP happens at the lock, even with nobody waiting; the one of the mutex only when a higher task blocks.}
+\end{figure}
+\paragraph{Why \texttt{NULL}?} (``Let's see if you studied FreeRTOS'', and it is not a trap.) It is the \textbf{handle} of the task whose priority changes, and \texttt{NULL} means the task that calls the function: since \texttt{lock\_resource} runs inside the task, under HLP the calling task gets the ceiling. A suggestion, for the exam and in general: when a FreeRTOS API takes a task handle, ``99\% of the time, probably 100\%'', passing \texttt{NULL} means \emph{this task}. It was so for the delete, for the suspend, for any API: remember it, and FreeRTOS becomes far easier to program than you may expect.
+\paragraph{Why still take the semaphore under HLP?} (``A tricky question, this will be an extra question.'') The raise to the ceiling stops the tasks in between, like M, but the ceiling is the priority of H itself: a task at the same priority can still run (tasks of equal priority can share the CPU, Unit 1 assumed they did not), and if L blocks inside its section, anybody can run. Without the take, somebody could steal the resource. So you take the lock as usual, and when you unlock you do one more thing: you \textbf{set the priority back}.
+\paragraph{The drawback of doing it by hand.} The priority given to \texttt{unlock\_resource} is written by you: if you get confused (``I don't know what you were doing last night'') and write the wrong label, you do not see the behaviour you expect. This is the price of not having the operating system deal with it.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-lock-variants.png}
+    \caption{The three versions of the lock in \texttt{apps/inversion.c}.}
+\end{figure}
+\paragraph{Why does FreeRTOS not do it for every semaphore?} A student: it would add memory and code, carried even by those who use a semaphore without inheritance. Correct, and there is more: (``Do we need inheritance on a counting semaphore?'') No. Inheritance belongs to \textbf{mutual exclusion}: only one task gets in, and until it gets out nobody else can enter the critical section, so there is one holder to raise. A counting semaphore serves a different paradigm: someone provides tokens, and others take them while there is at least one; changing priorities there could mess up the scheduling the programmer wanted\footnote{In class the reason given for inheritance in mutual exclusion was that without it ``I may end up in deadlocks''. What you end up in is \textbf{unbounded inversion} (Mars Pathfinder). Deadlock is a different problem, and inheritance does not prevent it: FreeRTOS mutexes can still deadlock (week 8); only the ceiling protocols prevent it (Unit 1).}. So FreeRTOS gives you the inheritance where it belongs, and you must remember the details: an unlock done by hand requires a proper reset of the priority. If you would like it automatic, you can always extend the API yourself, ``but I would not suggest that''.
+
+\subsection{Priority inheritance in FreeRTOS}
+\begin{itemize}
+    \item \textbf{Only mutexes have it.} Use a binary semaphore to \textbf{signal}, and a mutex to \textbf{protect data}.
+    \item \textbf{It happens inside the take.} When a task blocks on a mutex, the kernel raises the holder to the priority of that task, if it is lower. The give puts the priority back.
+    \item \textbf{There is no ceiling protocol} in the kernel: no HLP, no PCP. You can only do it by hand, as we did. So deadlock is still possible with mutexes, as in week 8.
+    \item \textbf{The inheritance is simplified.} A task that holds several mutexes keeps its highest inherited priority until it has given back \textbf{all} of them. This is safe, but it can last longer than the theory says.
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-nested.png}
+    \caption{L holds M1 and M2, and H blocks on M2. In theory L loses the inherited priority as soon as it gives M2; in FreeRTOS only when it has given back M1 too.}
+\end{figure}
+
+\subsection{Reading the kernel (optional): inheritance}
+For study at home, for those who want to see the code. \texttt{xQueueSemaphoreTake} in \texttt{FreeRTOS/Source/queue.c}, just before it blocks on a mutex, calls \texttt{xTaskPriorityInherit} in \texttt{tasks.c}. With some lines left out:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\scriptsize]
+BaseType_t xTaskPriorityInherit( TaskHandle_t const pxMutexHolder )
+{
+    TCB_t * const pxMutexHolderTCB = pxMutexHolder;
+    ...
+    if( pxMutexHolderTCB->uxPriority < pxCurrentTCB->uxPriority )
+    {
+        ...
+        if( listIS_CONTAINED_WITHIN( &( pxReadyTasksLists[ pxMutexHolderTCB->uxPriority ] ),
+                                     &( pxMutexHolderTCB->xStateListItem ) ) != pdFALSE )
+        {
+            ...
+            pxMutexHolderTCB->uxPriority = pxCurrentTCB->uxPriority;
+            prvAddTaskToReadyList( pxMutexHolderTCB );
+        }
+\end{lstlisting}
+The ready lists are \textbf{one per priority}, so a ready task whose priority changes must move to another list: this is why the code is more than one assignment. The give calls \texttt{xTaskPriorityDisinherit}, in \texttt{tasks.c}:
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\scriptsize]
+( pxTCB->uxMutexesHeld )--;
+
+if( pxTCB->uxPriority != pxTCB->uxBasePriority )
+{
+    /* Only disinherit if no other mutexes are held. */
+    if( pxTCB->uxMutexesHeld == ( UBaseType_t ) 0 )
+    {
+        ...
+        pxTCB->uxPriority = pxTCB->uxBasePriority;
+\end{lstlisting}
+Here you can see the simplification: \texttt{uxMutexesHeld} must reach 0 before the priority comes back to \texttt{uxBasePriority}. So \texttt{TCB\_t} keeps two priorities: the one in use, and the task's own.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-tcb.png}
+    \caption{Left: the fields of \texttt{TCB\_t} used this week. Right: what \texttt{xTaskPriorityInherit} does to the ready lists when H blocks on the mutex held by L.}
+\end{figure}
+
+\subsection{Task notifications}
+Semaphores and mutexes are not exactly facilities to \textbf{synchronize} tasks: that is, let's say, a side effect. In teaching, for simplicity, synchronization is presented that way: there is a critical section, and you use synchronization primitives around it. But what they really say is ``I need that task to finish working on something that I need''. Often what we want is closer to another kind of synchronization: \textbf{I need to wait for a certain task to do something, and then I run}. This is what the task notification API is for.
+
+Every task has a small \textbf{counter} inside the kernel. A task notification uses it as a semaphore, with no separate object: less memory, and faster. \textbf{Requirement}: S gives W two notifications, every 10 ticks; W wakes, and says how many it found.
+\par\noindent\begin{minipage}[t]{0.5\textwidth}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\scriptsize]
+/* apps/notify.c, vSender */
+for( int round = 1; round <= 3; round++ )
+{
+    vTaskDelay( 10 );
+    console_print( "sender: 2 notifications (tick %lu)\n",
+        ( unsigned long ) xTaskGetTickCount() );
+    xTaskNotifyGive( xWorker );
+    xTaskNotifyGive( xWorker );
+}
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\textwidth}
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\scriptsize]
+/* apps/notify.c, vWorkerTask */
+for( ;; )
+{
+    uint32_t count = ulTaskNotifyTake( pdTRUE,
+                         portMAX_DELAY );
+    console_print( "worker: woken, count %lu (tick %lu)\n",
+        ( unsigned long ) count,
+        ( unsigned long ) xTaskGetTickCount() );
+}
+\end{lstlisting}
+\end{minipage}
+\texttt{pdTRUE}: clear the counter on the way out, and return how much it was. \texttt{pdFALSE} would remove only one, like a counting semaphore. The sender runs a fixed number of rounds and then ends (for simplicity; it could go on), while the worker runs for ever, so it gets every notification. The output of \texttt{make APP=notify run}:
+{\verbatimscriptsize
+\begin{verbatim}
+notify: the sender gives twice, the worker wakes once
+sender: 2 notifications (tick 10)
+worker: woken, count 2 (tick 10)
+sender: 2 notifications (tick 20)
+worker: woken, count 2 (tick 20)
+sender: 2 notifications (tick 30)
+worker: woken, count 2 (tick 30)
+\end{verbatim}}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-notify.png}
+    \caption{The counter of W during one round. With \texttt{pdTRUE} one wake-up takes the whole count; with \texttt{pdFALSE} the take removes one, and W would wake twice, printing count 2 and then count 1 (the take returns the value \emph{before} it removes one).}
+\end{figure}
+\begin{itemize}
+    \item Each \texttt{xTaskNotifyGive} adds one to W's counter: these are two accumulated counts, not two separate wake-ups. S has the higher priority, so W does not run between the two gives, and it finds 2 at tick 10, and again at 20 and 30.
+    \item \texttt{pdTRUE} makes \texttt{ulTaskNotifyTake} return the whole accumulated count and clear it, so the next round starts at zero. If more gives arrived before W ran, the count would be larger; \texttt{pdFALSE} would remove only one and leave the rest for the next takes.
+    \item The sender must know \textbf{which task} it notifies: \texttt{xWorker}. That is the limit of notifications: \textbf{one receiver}, chosen in advance.
+    \item A notification cannot replace a mutex: it has no owner and no inheritance.
+    \item \emph{Is it busy waiting?} No. It behaves like a semaphore: until the value W needs arrives, W does not leave the take, and it waits \textbf{blocked}, using no CPU. Any lock \emph{can} be implemented as busy waiting, as you know, but it is not the best way to implement one, and this one is not.
+\end{itemize}
+In the general-purpose operating systems course, where these primitives are used for general parallelism, the timing is not expected to be exactly the same in every run. In FreeRTOS it must be: exactly the timing we expected, even with semaphores, mutexes or notifications involved. That is the link with the inversion: without it, that would not be the case.
+
+\paragraph{Where does \texttt{xWorker} come from?} The only thing the sender needs is the \textbf{handle} of the task to notify. In FreeRTOS you never pass an ID, you pass a handle. Here it is a global variable, filled by the \textbf{last parameter} of \texttt{xTaskCreate}: pass the address of a handle (\texttt{\&xWorker}), and if it is not \texttt{NULL} the API stores there the handle of the new task. You pass it by reference because it must be updated.
+\paragraph{Exercise: no global.} If you do not like global variables, which is fine, can you do it another way? Yes: pass the handle as the \textbf{parameter of the sender}. In \texttt{main} define a \texttt{TaskHandle\_t} (you may call it \texttt{xWorker} again), create the worker first, and pass the handle to \texttt{xTaskCreate} of the sender as its argument; in \texttt{vSender} remove the \texttt{( void ) pvParameters;} line, which only told the compiler that the parameter was not used, and store the parameter in a variable of type \texttt{TaskHandle\_t}, with a cast or not. The \texttt{\&xWorker} of the worker's creation stays: without it you do not get the handle. The professor left the code as an exercise, for home or the afternoon lab.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-handle.png}
+    \caption{Two places for the handle. A task handle stays the same for the whole life of the task, so either works; the difference is who can see it\protect\footnotemark.}
+\end{figure}
+\footnotetext{Pass the \textbf{value} of the handle (it is a pointer, so it fits in the \texttt{void *} argument), never the address of a local variable of \texttt{main}: on Cortex-M, when the scheduler starts, FreeRTOS sets the main stack pointer back to the top of the stack, and that stack is then used by the interrupts, so the locals of \texttt{main} are overwritten.}
+\emph{What is the difference?} The handle is the same for the whole life cycle of the task. Passed as a parameter, it reaches the sender in its start-up frame (in \texttt{r0}, like any first argument) and then lives on the sender's own stack: only the sender has it. As a global it lives in \texttt{.bss}, where any code of the file can read it or overwrite it: ``let's say it's a security issue'', both for the cybersecurity people and for the embedded system people who will do cybersecurity.
+
+\subsection{Event groups}
+Are notifications the only other mechanism? No, ``the APIs are full of possibilities''. An \textbf{event group} is a set of bits: another way to do a kind of functional synchronization, without a critical section on a shared resource. A task \textbf{sets} a bit to say ``this happened''; another task \textbf{waits} for some bits, all of them or any of them. A kind of status bits, made for synchronizations that need no data exchange: ``I did something, now you can go''. Unlike the tokens of a semaphore, \textbf{bits have names}.
+
+\textbf{Requirement}: W waits until both S1 and S2 have set their bit. S1 sets it every 10 ticks, and S2 every 30.
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\scriptsize]
+static EventGroupHandle_t xEvents;              /* apps/events.c, outside the functions */
+xEvents = xEventGroupCreate();                  /* in main */
+
+/* vSetter: S1 and S2 run the same function, with their own delay and bit */
+for( ;; )
+{
+    vTaskDelay( me->delay );
+    console_print( "%s: sets its bit (tick %lu)\n", me->name,
+                   ( unsigned long ) xTaskGetTickCount() );
+    xEventGroupSetBits( xEvents, me->bit );
+}
+
+/* vWaiter */
+for( ;; )
+{
+    xEventGroupWaitBits( xEvents, BIT_S1 | BIT_S2, pdTRUE, pdTRUE, portMAX_DELAY );
+    console_print( "W: both bits are set (tick %lu)\n", ( unsigned long ) xTaskGetTickCount() );
+}
+\end{lstlisting}
+The first \texttt{pdTRUE} \textbf{clears} the bits on the way out; the second one waits for \textbf{all} the bits, and \texttt{pdFALSE} would wait for any of them. The handle is the proper type, \texttt{EventGroupHandle\_t}, and a ``bit'' is not necessarily a single bit: it is a \textbf{mask}, whatever mask you need to test which bits are set. The output of \texttt{make APP=events run}:
+{\verbatimscriptsize
+\begin{verbatim}
+events: W waits for the bits of S1 and S2
+S1: sets its bit (tick 10)
+S1: sets its bit (tick 20)
+S2: sets its bit (tick 30)
+W: both bits are set (tick 30)
+S1: sets its bit (tick 30)
+S1: sets its bit (tick 40)
+S1: sets its bit (tick 50)
+\end{verbatim}}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-events.png}
+    \caption{The two bits over time. A set on a bit already set changes nothing; W wakes when the pair is complete, and clears both.}
+\end{figure}
+\begin{itemize}
+    \item W wakes at tick 30, when S2 sets the second bit: S1's bit was already set from tick 10, and the wait for all the bits is now satisfied. The repeated set of S1 at 20 changes nothing: a bit is either set or not, so it does not count like a notification.
+    \item \textbf{The order within the same tick matters.} The output shows \texttt{S2 ... tick 30}, then W clears both bits and prints, then \texttt{S1 ... tick 30}: W was woken by S2 completing the pair, not by the later set of S1. W has priority 2 and the setters 1, so as soon as both bits are set W runs, between the two setter lines.
+    \item S1's bit, set after W's clear, \textbf{stays set} for the next round: the next wait begins with S1 already satisfied.
+\end{itemize}
+\paragraph{Notifications and event groups.} The difference is functional more than in what is inside. (``How many bits can I get?'') Many\footnote{``Let's count them in the lab'': an event group holds 24 bits when ticks are 32-bit, as here, and 8 with 16-bit ticks; the top 8 bits of the word are reserved for the kernel.}. So one provider can work with several tasks at the same time: one bit for one task, another bit for another. A notification goes to the single counter of one task; with an event group each task waits on its own bits, and the others stay where they are. That is why it is a \textbf{group}: different bits, for different setters and different waiters, working together.
+\paragraph{Can a task change the bits of others?} (A question from the class.) The operating system does not protect anything: it depends on how you use the handle, and where it is. If it is global and more than one task sets the bits, you must handle it, and you may need priorities handled properly as well, or the others never get their bit in time: ``even more critical than a normal critical section''\footnote{The single calls are already safe: the kernel makes each \texttt{xEventGroupSetBits} atomic (it suspends the scheduler inside), so you do not need a lock around one set. What the kernel does not check is \textbf{who} sets \textbf{which} bit: any task with the handle can set or clear any bit, so the meaning of each bit is a convention of your application.}.
+
+\paragraph{Where is this useful?} Think of an \textbf{IoT application}. There is usually no full operating system, so you need an RTOS, because timing matters. Most of the time an IoT device is a mix of \textbf{sensing}, some \textbf{computation}, and less important tasks (not the real idle task, just tasks that matter less): at least three priorities. What is less important gets the lowest priority. Computation does \textbf{not} usually get the highest: the sensing is the most important part, because ``99 and all the nines you want'' of the time it provides the data for the computation. The data produced by the sensing task is a critical section, with its inversion handled if needed. And the computation starts on a set of events of the system, which the sensing side also tracks: every time the monitoring task sees an event it sets a bit, and when all the bits the computation needs are set, the computation starts. This is the kind of thing event groups are for.
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-iot.png}
+    \caption{Two mechanisms in one application: a mutex for the shared data, an event group to start the computation.}
+\end{figure}
+To summarize: the priority-inversion protocols are for \textbf{shared resources}, and they generate a way to interleave tasks for that specific purpose. Task notifications and events serve different ideas: synchronization requirements without a shared resource, which you still need to implement \textbf{without busy waiting}. Since FreeRTOS lets you do whatever you like until it compiles, you could synchronize tasks in the most naive and fantastic ways, writing everything on your own; most of them would end in some sort of busy waiting, a task running just to check something: scheduling for nothing. These APIs give you ways to program complex things properly. You will practise them in the lab.
+
+\subsection{Which one to use}
+\begin{center}
+\small
+\begin{tabular}{P{0.4} l P{0.33}}
+    \hline
+    \textbf{We want} & \textbf{Use} & \textbf{Why} \\
+    \hline
+    To protect shared data & mutex & an owner, and priority inheritance \\
+    To tell one known task that something happened & task notification & the lightest: no object to create \\
+    To tell any task that something happened, or to count & semaphore & any task can wait on it \\
+    To wait for several different things & event group & bits have names \\
+    To pass data & queue & as in week 8 \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-which.png}
+    \caption{The same choice as a decision: start from the requirement, then pick the object.}
+\end{figure}
+
+\section{Unit 3: summary}
+\begin{itemize}
+    \item A binary semaphore shows \textbf{unbounded inversion}: H runs last, after M. A \textbf{mutex} removes it, with priority inheritance done inside the take; the printed priority of L (1, then 3) proves it.
+    \item FreeRTOS has no ceiling protocol, but you can do it by hand with \texttt{vTaskPrioritySet( NULL, CEILING )} before the take, and the restore after the give; \texttt{NULL} means the calling task, and the restored priority is your responsibility. The schedule can equal the mutex one, but the raise comes earlier.
+    \item Inheritance only on mutexes; no ceiling, so deadlock is still possible; a task with several mutexes keeps its inherited priority until it has given back all of them.
+    \item \textbf{Task notifications} are the lightest way to tell one known task (a counter in its TCB, \texttt{pdTRUE} takes all, \texttt{pdFALSE} one). \textbf{Event groups} wait for several named things, all or any.
+\end{itemize}
+
+\section{Week 9: where to find the code}
+{\sloppy \path{freertos-labs/week-09/} holds \path{base/} and \path{solution/}; the kernel is in \path{freertos-labs/FreeRTOS/Source/}, the task sets of the tool in \path{course-material/tools/schedsim/examples/}. In the solution:\par}
+\begin{itemize}\sloppy
+    \item \texttt{Makefile} and \texttt{FreeRTOSConfig.h}: the build, \texttt{ICOUNT}, the \texttt{DEMO} words and the kernel settings;
+    \item \texttt{apps/common/work.c} and \texttt{apps/common/work.h}: \texttt{work\_ticks};
+    \item \texttt{bsp/trace.c} and \texttt{bsp/trace.h}: the trace module, now with \texttt{report\_miss};
+    \item \texttt{bsp/startup.c}, \texttt{bsp/mps2\_m3.ld}, \texttt{bsp/uart.c}, \texttt{bsp/syscalls.c}, \texttt{bsp/console.c}, \texttt{bsp/hooks.c}: the board support, as last week;
+    \item \texttt{apps/rm.c}, \texttt{apps/inversion.c}, \texttt{apps/notify.c}, \texttt{apps/events.c}: the four programs.
+\end{itemize}
+Every file in the solution folder is commented line by line. If these notes and the code ever disagree, \textbf{the code is the reference}. The resources of the week: the lecture notes, a self-assessment, the synchronization exercises (Part D), the starting code, the full solution, and the \texttt{schedsim} tool.
+
+\paragraph{Before the next class.}
+\begin{itemize}
+    \item Redo the charts of Unit 1 on paper, for each protocol, and check them with \texttt{schedsim run -{}-protocol}.
+    \item Compute the blocking times and the response times of a task set by hand, and check them with \texttt{schedsim explain -{}-protocol}.
+    \item Solve Part D of the synchronization sheet.
+    \item Change one thing at a time in \texttt{week-09/solution}: a period, a C, a priority. Predict the schedule first, then run it.
+    \item Work through the self-assessment without looking at the solutions first.
+\end{itemize}
+
+\section{A prova di coglione}
+Fino alla settimana 6 i task venivano schedulati con le priorità, nell'ipotesi che fossero \textbf{indipendenti}: niente in comune. Nella settimana 8 abbiamo protetto i dati condivisi con i lock, senza guardare le priorità. Questa settimana si mettono insieme le due cose: che cosa succede quando task con priorità diverse condividono una risorsa. Il percorso è diviso in tre unità.
+\begin{itemize}
+    \item \textbf{Unità 1: risorse condivise nello scheduling real-time (solo carta).} Un task ad alta priorità può restare bloccato da uno a bassa priorità; quattro protocolli (NPP, HLP, PIP, PCP) che limitano questa attesa; come calcolare il tempo di blocco $B$ e come aggiungerlo all'analisi del tempo di risposta. Sono esercizi d'esame.
+    \item \textbf{Unità 2: la teoria predice, FreeRTOS misura.} Come rendere ripetibile il tempo dentro QEMU (\texttt{-icount}), un carico di lavoro che occupa davvero la CPU (\texttt{work\_ticks}), il task set della settimana 6 in FreeRTOS con lo stesso Gantt della carta e del tool, e un rilevatore di deadline mancate.
+    \item \textbf{Unità 3: l'inversione in FreeRTOS.} L'inversione illimitata in un programma vero, il mutex che la elimina, il ceiling fatto a mano, e due modi leggeri per sincronizzare i task: le notifiche e gli event group.
+\end{itemize}
+In breve: prima si capisce \emph{perché} condividere una risorsa rompe le priorità e come lo si limita sulla carta, poi si costruisce un ambiente dove teoria e pratica coincidono tick per tick, infine si vede l'inversione dal vivo e gli strumenti di FreeRTOS per evitarla.
+
+\subsection{Unità 1}
+\paragraph*{L'idea.} Se un task a bassa priorità tiene il lock di una risorsa quando arriva un task ad alta priorità che ne ha bisogno, quello importante deve \textbf{aspettare quello meno importante}. Non si può evitare del tutto (la sezione critica va finita, o i dati restano a metà): si può solo \textbf{limitare} quanto dura, e \textbf{calcolarlo}.
+
+\subsubsection*{1. Bloccato non vuol dire prelazionato}
+\begin{itemize}
+    \item \textbf{Prelazionato} (preempted): il task aspetta uno a priorità \textbf{più alta}. È normale: le priorità servono a questo.
+    \item \textbf{Bloccato} (blocked): il task aspetta uno a priorità \textbf{più bassa}, per colpa di una risorsa. Questa è l'\textbf{inversione di priorità}.
+    \item Il \textbf{tempo di blocco} $B$ di un task è il tempo massimo per cui può restare bloccato. Serve per verificare le deadline: un'inversione breve si assorbe col margine (nessun sistema reale lavora al 100\% di utilizzo), una lunga rompe lo scheduling.
+\end{itemize}
+
+\subsubsection*{2. L'inversione illimitata}
+D (la più bassa) blocca S; B si blocca su S; arriva C, che \textbf{non usa S} ma ha priorità più alta di D, e prelaziona D: D non può rilasciare S, e B aspetta anche C. Ogni task di media priorità in più allunga l'attesa di B di tutto il suo tempo di calcolo: \textbf{nessun limite}. È esattamente il guasto di \textbf{Mars Pathfinder} (1997): il task del bus (alto) aspettava il mutex tenuto dal task meteo (basso), il task di comunicazione (medio, lungo) prelazionava il task meteo, il task del bus mancava la deadline, il watchdog resettava tutto. La correzione: attivare l'opzione di \textbf{ereditarietà della priorità} del mutex, che era spenta. Un'impostazione.
+
+\subsubsection*{3. Il ceiling e le quattro regole}
+Il \textbf{ceiling} di una risorsa è la priorità più alta tra i task che la usano. Un \textbf{protocollo} cambia la priorità di un task attorno alle sue sezioni critiche, per tenere corto il blocco.
+\begin{center}
+\footnotesize
+\begin{tabular}{P{0.08} P{0.3} P{0.25} P{0.24}}
+    \hline
+    & \textbf{la regola} & \textbf{pro} & \textbf{contro} \\
+    \hline
+    \textbf{NPP} & chi tiene una risorsa non può essere prelazionato da nessuno & semplicissimo (al tick non si chiama lo scheduler); non servono i ceiling & blocca anche chi non usa la risorsa \\
+    \textbf{HLP} & al lock la priorità sale \textbf{subito} al ceiling, all'unlock torna & chi è sopra il ceiling gira normalmente; niente deadlock & alza anche quando nessuno aspetta; servono i ceiling \\
+    \textbf{PIP} & chi tiene il lock eredita la priorità del task che si blocca, \textbf{solo quando} si blocca & reagisce solo alla contesa vera; non servono i ceiling (lo fa il mutex di FreeRTOS) & blocco a catena; deadlock possibile \\
+    \textbf{PCP} & come PIP, più un \textbf{test prima di ogni lock}, anche su risorsa libera: la priorità deve superare tutti i ceiling delle risorse tenute da \textbf{altri} task & niente catene, niente deadlock & il più complesso; servono i ceiling \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-compare.png}
+    \caption{Lo stesso task set con le quattro regole (con una sola risorsa PCP dà lo stesso schedule di PIP). La barra scura indica i tick dentro la sezione critica su S.}
+\end{figure}
+\begin{itemize}
+    \item \textbf{Blocco diretto}: B vuole S e D la tiene. \textbf{Push-through}: C non usa S ma aspetta lo stesso, perché D gira con la priorità ereditata da B; è proprio ciò che protegge B da C.
+    \item \textbf{Blocco a catena} (solo PIP): in un solo job B può essere bloccato da D su Q \emph{e poi} da C su S. PCP lo impedisce: C non riesce nemmeno a prendere S (libera!) finché D tiene Q, perché Q ha ceiling 3 e C ha priorità 2.
+    \item \textbf{PCP e deadlock}: T1 prende S poi Q, T2 prende Q poi S. Finché uno dei due tiene la sua prima risorsa, l'altro non supera il test, quindi il ciclo non può partire.
+    \item HLP si chiama anche \emph{immediate priority ceiling}. HLP e PCP danno lo stesso $B$, ma HLP è molto più facile da implementare. Quasi tutti i kernel real-time offrono l'ereditarietà nei mutex, perché il programmatore non deve dichiarare i ceiling.
+\end{itemize}
+
+\subsubsection*{4. Calcolare $B$ a mano}
+Una sezione critica può bloccare un task solo se: (1) appartiene a un task a priorità \textbf{più bassa}, e (2) è su una risorsa con ceiling \textbf{almeno} pari alla priorità del task.
+\begin{itemize}
+    \item \textbf{NPP}: la sezione più lunga di un task più basso, su \textbf{qualsiasi} risorsa (qui la regola (2) non conta).
+    \item \textbf{HLP e PCP}: la più lunga tra quelle che rispettano (1) e (2). Una sola.
+    \item \textbf{PIP}: due somme, e si prende la \textbf{più piccola}: \emph{per task} (la più lunga di ogni task più basso, sommate) e \emph{per risorsa} (la più lunga su ogni risorsa, sommate).
+\end{itemize}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u1-blocking-method.png}
+    \caption{Il metodo sul task set dell'esempio PIP/PCP: per B, PIP dà $3 + 2 = 5$, PCP solo la più lunga, 3.}
+\end{figure}
+Due avvertenze: una sezione annidata non si somma a quella che la contiene, e $B$ è un \textbf{limite superiore}: in un'esecuzione particolare il blocco vero può essere minore. Non confondere il blocco con l'attesa dovuta a task \textbf{più alti}: quella è interferenza, e va nella sommatoria della RTA, non in $B$ (è l'errore del ``5'' contato in classe per C sotto NPP).
+
+\subsubsection*{5. RTA con il blocco}
+\[ R_i = C_i + B_i + \sum_{j \in hp(i)} \left\lceil \frac{R_i}{T_j} \right\rceil C_j \]
+Si parte da $R^{(0)} = C + B$, si itera finché due valori consecutivi sono uguali (\textbf{punto fisso}) o si supera la deadline. Esempio, task B ($C = 2$, $T = D = 10$, sopra c'è solo A con $C = 2$, $T = 8$):
+\begin{itemize}
+    \item \textbf{PCP} ($B = 3$): $5 \rightarrow 2 + 3 + \lceil 5/8 \rceil \cdot 2 = 7 \rightarrow 7$. $7 \le 10$: \textbf{garantito}.
+    \item \textbf{PIP} ($B = 5$): $7 \rightarrow 9 \rightarrow 2 + 5 + \lceil 9/8 \rceil \cdot 2 = 11$. $11 > 10$: \textbf{non garantito}. Il protocollo cambia il risultato dell'analisi.
+\end{itemize}
+Errori tipici: dimenticare $B$ in $R^{(0)}$; usare il $B$ di un altro protocollo; fermarsi prima del punto fisso; mettere $B$ al task più basso (che non può essere bloccato da nessuno: $B = 0$).
+
+\subsubsection*{6. Come disegnare un Gantt con un protocollo}
+Tick per tick, sempre gli stessi passi:
+\begin{enumerate}
+    \item chi è \textbf{pronto} (arrivato e non finito);
+    \item la \textbf{priorità effettiva} di ognuno: quella base, o quella alzata dal protocollo (NPP: massima mentre tiene la risorsa; HLP: ceiling dal lock; PIP/PCP: quella del task che blocca);
+    \item chi deve prendere un lock in questo tick e se ci riesce (risorsa libera? con PCP anche il test sui ceiling); se no, si blocca e (PIP/PCP) il detentore eredita;
+    \item gira il pronto con la priorità effettiva più alta (a parità, chi è già nella sezione critica);
+    \item alla fine della sezione: unlock, la priorità torna, i bloccati si svegliano.
+\end{enumerate}
+Il trucco delle figure: disegna sotto il Gantt la \textbf{priorità del task che tiene la risorsa}. Il momento in cui sale distingue subito HLP (al lock) da PIP (quando qualcuno si blocca). Ricorda che ``\texttt{S, from 1 for 4}'' conta unità di \textbf{esecuzione}, non di tempo.
+
+\subsection{Unità 2}
+\paragraph*{L'idea.} Per confrontare un programma con la teoria, un task con $C = 2$ deve occupare davvero 2 tick di CPU, e lo stesso programma deve dare sempre la stessa traccia. Di base QEMU non lo garantisce.
+
+\subsubsection*{1. QEMU e i due clock}
+Sulla scheda vera c'è un solo clock (25 MHz). QEMU non è un simulatore accurato nel tempo: il clock emulato \textbf{segue quello del tuo computer}, quindi un ciclo di attesa attiva non consuma quasi tempo emulato, e quanto ne consuma dipende dal PC e dal suo carico. Finché contavano solo le priorità andava bene; con le risorse condivise no.
+\begin{center}
+\small
+\begin{tabular}{l P{0.68}}
+    \hline
+    \texttt{-icount} & QEMU conta le istruzioni, e il clock emulato si muove solo con loro \\
+    \texttt{shift=3} & un'istruzione dura $2^3 = 8$ ns: un tick da 10 ms sono 1.250.000 istruzioni \\
+    \texttt{align=off} & QEMU non rallenta per seguire il clock del PC \\
+    \texttt{sleep=off} & quando tutti i task dormono, il clock salta subito al prossimo evento \\
+    \hline
+\end{tabular}
+\end{center}
+Risultato: \textbf{stessa traccia ogni volta, su ogni computer}. Ma il tempo emulato è \textbf{ripetibile, non realistico}: ogni istruzione costa uguale, niente cache, stalli di pipeline, wait state o contesa del bus. Sull'hardware vero bisogna comunque misurare (``non ho mai visto un progetto vero funzionare al primo colpo sulla scheda'').
+
+\subsubsection*{2. \texttt{work\_ticks}: lavoro che occupa la CPU}
+Il \texttt{busy\_work} della settimana 8 guardava il contatore dei tick: se il task veniva prelazionato, il tempo passava lo stesso e il task ``lavorava'' senza girare. \texttt{work\_ticks( n )} invece è un \textbf{ciclo contato}: se il task è prelazionato, il ciclo si ferma con lui.
+\begin{itemize}
+    \item Un giro del ciclo sono 7 istruzioni (con \texttt{-O0}): $1.250.000 / 7 \approx 178.571$ giri per tick. Misurati 178.561 (l'interrupt del tick ruba qualche istruzione); usati \textbf{178.600}, un po' di più, così un job finisce \textbf{subito dopo} il suo tick.
+    \item Vale \textbf{solo} con questo \texttt{-icount} e con \texttt{-O0}. Con le ottimizzazioni il compilatore potrebbe togliere il ciclo (il \texttt{volatile} lo evita, ma il numero di istruzioni per giro cambierebbe).
+    \item \textbf{La domanda dei 10 milioni}: per avere un'emulazione prevedibile abbiamo spento le ottimizzazioni. Ma il codice vero andrà con \texttt{-O3}, e a quel punto l'emulazione non vale più: serve l'hardware. E \texttt{-O0} vale per tutto ciò che è compilato con quei flag, non solo per questa funzione. Attenzione anche agli agenti AI: se chiedi ``codice prevedibile'' possono spegnere le ottimizzazioni senza dirtelo.
+    \item Tra teoria e pratica una differenza di un tick è normale: la teoria assume che il sistema operativo non usi tempo.
+\end{itemize}
+
+\subsubsection*{3. Il task periodico: \texttt{xTaskDelayUntil}, mai \texttt{vTaskDelay}}
+È l'errore che ``la maggior parte di voi farà all'esame''. \texttt{vTaskDelay( T )} aspetta T tick \textbf{da adesso}: il periodo diventa lavoro $+$ T, e slitta. \texttt{xTaskDelayUntil( \&last, T )} si sveglia a \texttt{last} $+$ T, qualunque sia la durata del lavoro, e aggiorna \texttt{last}.
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+TickType_t last = 0;                      /* tutti i task partono a 0 */
+for( ;; )
+{
+    work_ticks( me->c );                  /* C tick di CPU */
+    if( xTaskDelayUntil( &last, me->t ) == pdFALSE )
+    {
+        report_miss( me->name, ( uint32_t ) last );   /* deadline mancata */
+    }
+}
+\end{lstlisting}
+\begin{itemize}
+    \item Il parametro di un task è un \texttt{void *} (prototipo fisso di FreeRTOS): dentro lo si \textbf{converte} al tipo vero (\texttt{periodic\_t *}) per usare \texttt{me->c}; in macchina un puntatore è solo un indirizzo, il tipo serve al compilatore.
+    \item \texttt{x} perché restituisce un valore: \texttt{pdFALSE} se il momento in cui svegliarsi è \textbf{già passato}, cioè il job è in ritardo. Dopo la chiamata \texttt{last} è il rilascio successivo, cioè la deadline del job appena finito.
+    \item \texttt{report\_miss} \textbf{memorizza} soltanto (nome, deadline, tick): stampare subito sarebbe lento e cambierebbe i tempi misurati. Il task R, a priorità alta, dopo un major frame chiama \texttt{trace\_dump}, che stampa tutto.
+    \item Per usare \texttt{uxTaskPriorityGet} e \texttt{vTaskPrioritySet} vanno attivati due flag in \texttt{FreeRTOSConfig.h}: la filosofia di FreeRTOS è dare il minimo indispensabile (``il peggior nemico di un programma è il programmatore'').
+\end{itemize}
+
+\subsubsection*{4. Leggere traccia e grafico}
+Ogni riga \texttt{T <tick> <da> <a>} è un cambio di task. \texttt{T 0 idle R} e \texttt{T 0 R A}: R ha la priorità più alta, ma la prima cosa che fa è dormire, e FreeRTOS passa subito ad A, nello stesso tick. Il grafico di \texttt{schedsim trace} dà una lettera per ogni tick intero: \texttt{ABBCACBBAC..}, uguale alla carta e a \texttt{schedsim run}. Le due righe al tick 9 (\texttt{T 9 A B}, \texttt{T 9 B C}) vengono dalla ``coda'' di \texttt{work\_ticks}: B aveva ancora pochi microsecondi di lavoro quando A l'ha prelazionato all'8. Senza \texttt{-icount} lo stesso programma dà schedule diversi a ogni esecuzione: la traccia parla del tuo computer, non del tuo programma.
+
+\subsubsection*{5. La deadline mancata (\texttt{DEMO=overload})}
+C passa da 3 a 6 tick. Nei primi 12 tick A e B ne usano 7, ne restano 5 per C: il sesto tick arriva solo al 15. Il report dice \texttt{MISS C deadline 12, finished at tick 17}; il tool dice fine ideale a 16. Non è una contraddizione: A prelaziona C al 16, e C finisce la sua piccola coda al 17. Trovato con un log e una traccia, \textbf{senza debugger}.
+
+\subsection{Unità 3}
+\paragraph*{L'idea.} Lo stesso programma con tre task (L tiene la risorsa 4 tick, H arriva a 1 e la vuole per 2, M arriva a 2 e lavora 6 tick senza risorsa), protetto in tre modi diversi: cambiano solo \texttt{lock\_resource} e \texttt{unlock\_resource}.
+
+\subsubsection*{1. Semaforo binario, mutex, ceiling a mano}
+\begin{center}
+\small
+\begin{tabular}{l l l P{0.33}}
+    \hline
+    \textbf{versione} & \textbf{schedule} & \textbf{L stampa} & \textbf{perché} \\
+    \hline
+    binario (default) & \texttt{LLMMMMMMLLHH..} & priorità 1 & nessun protocollo: M passa davanti, H gira per ultimo \\
+    \texttt{DEMO=mutex} & \texttt{LLLLHHMMMMMM..} & priorità 3 & PIP nel kernel: L sale a 3 quando H si blocca (tick 1) \\
+    \texttt{DEMO=hlp} & \texttt{LLLLHHMMMMMM..} & priorità 3 & HLP a mano: L sale al ceiling al lock (tick 0) \\
+    \hline
+\end{tabular}
+\end{center}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=1\textwidth]{contents/images/week-09/w9-u3-hlp-vs-mutex.png}
+    \caption{Mutex e HLP: stesso schedule e stessa priorità stampata, ma L sale in momenti diversi.}
+\end{figure}
+\begin{itemize}
+    \item Il semaforo binario parte vuoto: in \texttt{main} serve un \texttt{xSemaphoreGive} per renderlo libero. Il mutex parte libero.
+    \item \textbf{Solo i mutex hanno l'ereditarietà}: un mutex ha un \textbf{proprietario}, un semaforo binario può essere rilasciato da chiunque. Semaforo binario per \textbf{segnalare}, mutex per \textbf{proteggere dati}.
+    \item \textbf{HLP a mano}: \texttt{vTaskPrioritySet( NULL, CEILING )} prima del take, e dopo il give si torna alla priorità del task. \texttt{NULL} = il task che chiama (vale per quasi tutte le API di FreeRTOS che prendono un handle). Il take serve ancora: un task alla stessa priorità del ceiling (H) potrebbe girare, e senza lock entrerebbe.
+    \item La priorità da ripristinare la scrivi tu (\texttt{PRIO\_L}): se sbagli etichetta, il comportamento è sbagliato e nessuno te lo dice. \texttt{vTaskPrioritySet} cambia anche la priorità base, quindi il kernel non si ricorda quella vecchia.
+    \item Definisci \texttt{CEILING} come \texttt{PRIO\_H}, non come il numero 3: se cambi le priorità, il ceiling segue da solo.
+\end{itemize}
+
+\subsubsection*{2. L'ereditarietà in FreeRTOS}
+\begin{itemize}
+    \item Avviene \textbf{dentro il take}: quando un task si blocca su un mutex, il kernel alza il detentore alla sua priorità (se è più bassa), spostandolo nella ready list giusta (una lista per priorità). Il give la rimette a posto.
+    \item \textbf{Niente ceiling nel kernel}: niente HLP né PCP, quindi con i mutex il \textbf{deadlock è ancora possibile} (settimana 8). L'ereditarietà evita l'inversione illimitata, non il deadlock.
+    \item \textbf{Semplificata}: chi tiene più mutex conserva la priorità ereditata più alta finché non li ha restituiti \textbf{tutti} (\texttt{uxMutexesHeld} deve arrivare a 0). Sicuro, ma può durare più che in teoria.
+    \item Sui semafori counting l'ereditarietà non avrebbe senso: non c'è un proprietario da alzare, i token li dà uno e li prendono altri.
+\end{itemize}
+
+\subsubsection*{3. Le notifiche}
+Ogni task ha un piccolo \textbf{contatore} nel suo TCB: una notifica lo usa come un semaforo, senza creare nessun oggetto (meno memoria, più veloce).
+\begin{itemize}
+    \item \texttt{xTaskNotifyGive( task )} aggiunge 1; \texttt{ulTaskNotifyTake( pdTRUE, timeout )} aspetta (BLOCKED, niente busy waiting), restituisce il valore e lo \textbf{azzera}; con \texttt{pdFALSE} toglie solo 1, come un semaforo counting.
+    \item S fa due give di fila e ha priorità più alta: W si sveglia \textbf{una volta} e trova 2.
+    \item Limiti: \textbf{un solo destinatario}, scelto in anticipo (serve il suo handle); niente proprietario né ereditarietà, quindi non sostituisce un mutex.
+    \item L'handle si ottiene dall'ultimo parametro di \texttt{xTaskCreate} (\texttt{\&xWorker}). Invece della globale si può passare come parametro del sender (creando prima il worker): lo vede solo lui. Passa il valore dell'handle, mai l'indirizzo di una variabile locale di \texttt{main}.
+\end{itemize}
+
+\subsubsection*{4. Gli event group}
+Un insieme di \textbf{bit con un nome}: un task ne imposta uno per dire ``è successo'', un altro aspetta alcuni bit, \textbf{tutti} o \textbf{uno qualsiasi}.
+\begin{lstlisting}[language=C, showstringspaces=false, basicstyle=\ttfamily\footnotesize]
+xEventGroupSetBits( xEvents, BIT_S1 );
+xEventGroupWaitBits( xEvents, BIT_S1 | BIT_S2,
+                     pdTRUE,           /* azzera i bit all'uscita */
+                     pdTRUE,           /* aspetta TUTTI i bit (pdFALSE: uno qualsiasi) */
+                     portMAX_DELAY );
+\end{lstlisting}
+\begin{itemize}
+    \item Impostare un bit già impostato non cambia niente: un bit non conta come una notifica.
+    \item W si sveglia al tick 30, quando S2 completa la coppia; il bit di S1 impostato dopo l'azzeramento, sempre al tick 30, resta valido per il giro dopo. L'ordine dentro lo stesso tick conta.
+    \item Molti bit (24 con tick a 32 bit): un solo task può svegliare task diversi, ciascuno sul suo bit. Il kernel non controlla chi imposta quale bit: il significato è una convenzione della tua applicazione.
+    \item Esempio IoT: sensing (alta priorità) scrive dati condivisi protetti da un mutex e imposta bit di evento; il calcolo (media priorità) aspetta tutti i bit che gli servono.
+\end{itemize}
+
+\subsubsection*{5. Quale usare}
+\begin{center}
+\small
+\begin{tabular}{P{0.45} l}
+    \hline
+    \textbf{voglio} & \textbf{uso} \\
+    \hline
+    proteggere dati condivisi & mutex (proprietario ed ereditarietà) \\
+    avvisare \textbf{un} task noto che è successo qualcosa & notifica (la più leggera) \\
+    avvisare un task qualsiasi, o contare eventi & semaforo \\
+    aspettare \textbf{più} cose diverse & event group \\
+    passare dati & coda (settimana 8) \\
+    \hline
+\end{tabular}
+\end{center}
+
+\subsubsection*{Promemoria API della settimana}
+\begin{center}
+\footnotesize
+\begin{tabular}{P{0.5} P{0.42}}
+    \hline
+    \textbf{chiamata} & \textbf{a che cosa serve} \\
+    \hline
+    \texttt{xTaskDelayUntil( \&last, T )} & periodo esatto; \texttt{pdFALSE} se in ritardo \\
+    \texttt{uxTaskPriorityGet( NULL )} / \texttt{vTaskPrioritySet( NULL, p )} & legge / cambia la priorità del task chiamante (servono gli \texttt{INCLUDE\_...}) \\
+    \texttt{xSemaphoreCreateMutex()} & lock con proprietario ed ereditarietà \\
+    \texttt{xSemaphoreCreateBinary()} + \texttt{xSemaphoreGive} & segnale; nessuna ereditarietà \\
+    \texttt{xTaskNotifyGive( t )} / \texttt{ulTaskNotifyTake( clear, timeout )} & semaforo leggero verso un solo task \\
+    \texttt{xEventGroupCreate()}, \texttt{xEventGroupSetBits( g, b )} & crea il gruppo, imposta bit (\texttt{"event\_groups.h"}) \\
+    \texttt{xEventGroupWaitBits( g, b, clear, all, timeout )} & aspetta tutti o uno dei bit \\
+    \texttt{work\_ticks( n )}, \texttt{report\_miss( nome, deadline )}, \texttt{trace\_dump()} & aiuti del corso: carico, deadline mancate, traccia \\
+    \texttt{make APP=x DEMO=y run}, \texttt{ICOUNT=} & programma, variante (\texttt{overload}, \texttt{mutex}, \texttt{hlp}), niente tempo emulato \\
+    \hline
+\end{tabular}
+\end{center}
+
+% ripristina l'impostazione di pagina salvata all'inizio del capitolo
+\makeatletter\let\@texttop\wixSavedTextTop\let\@textbottom\wixSavedTextBottom\makeatother
